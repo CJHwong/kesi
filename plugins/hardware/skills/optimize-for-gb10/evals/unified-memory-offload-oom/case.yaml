@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: unified-memory-offload-oom
+expected_outcome: |
+  Explains unified memory: CPU offload frees nothing, how to measure memory (MemAvailable), mmap load slowness, and an evidence-based plan.

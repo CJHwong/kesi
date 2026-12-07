@@ -1,0 +1,8 @@
+{"version": 2, "width": 80, "height": 20, "timestamp": 1767225600, "env": {"SHELL": "/bin/zsh", "TERM": "xterm-256color"}}
+[0.2, "o", "\u001b[32m$\u001b[0m "]
+[0.8, "o", "echo hello"]
+[1.2, "o", "\r\nhello\r\n"]
+[1.5, "o", "\u001b[32m$\u001b[0m "]
+[2.3, "o", "ls"]
+[2.7, "o", "\r\nREADME.md  src  tests\r\n"]
+[3.0, "o", "\u001b[32m$\u001b[0m "]

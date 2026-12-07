@@ -1,0 +1,15 @@
+{
+  "name": "kit",
+  "description": "Everyday skills: work status, session handoff, and inbox triage.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "status",
+    "handoff",
+    "session",
+    "triage"
+  ]
+}

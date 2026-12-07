@@ -1,0 +1,652 @@
+#!/usr/bin/env bash
+#
+# Set up a Codex profile home.
+#
+# A Codex profile is a directory that CODEX_HOME points at. Codex resolves
+# config.toml, auth.json, sessions, and the state databases under it. Verified
+# against codex-cli 0.163.0: `codex doctor` loaded config.toml and resolved
+# state_5.sqlite from the CODEX_HOME it was given.
+#
+# Two modes:
+#   1) auth    copy a CODEX_HOME auth.json into the profile
+#   2) config  carry config, and optionally share the source history
+#
+# Config mode never carries a credential. Auth mode copies it on request. See
+# SKILL.md for the rotation cost.
+
+set -Eeuo pipefail
+
+default_source_dir="$HOME/.codex"
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+bundled_items_file="$script_dir/shared-items.txt"
+user_items_file="${XDG_CONFIG_HOME:-$HOME/.config}/codex-profile/shared-items.txt"
+bundled_inherited_file="$script_dir/inherited-items.txt"
+user_inherited_file="${XDG_CONFIG_HOME:-$HOME/.config}/codex-profile/inherited-items.txt"
+
+shared_items=()
+private_items=()
+state_items=()
+
+fail() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+resolve_items_file() {
+  if [ -n "${CODEX_PROFILE_SHARED_ITEMS:-}" ]; then
+    [ -f "$CODEX_PROFILE_SHARED_ITEMS" ] \
+      || fail "CODEX_PROFILE_SHARED_ITEMS points at no file: $CODEX_PROFILE_SHARED_ITEMS"
+    printf '%s\n' "$CODEX_PROFILE_SHARED_ITEMS"
+    return
+  fi
+
+  if [ -f "$user_items_file" ]; then
+    printf '%s\n' "$user_items_file"
+    return
+  fi
+
+  [ -f "$bundled_items_file" ] || fail "no shared-items file found: $bundled_items_file"
+  printf '%s\n' "$bundled_items_file"
+}
+
+resolve_inherited_file() {
+  if [ -n "${CODEX_PROFILE_INHERITED_ITEMS:-}" ]; then
+    [ -f "$CODEX_PROFILE_INHERITED_ITEMS" ] \
+      || fail "CODEX_PROFILE_INHERITED_ITEMS points at no file: $CODEX_PROFILE_INHERITED_ITEMS"
+    printf '%s\n' "$CODEX_PROFILE_INHERITED_ITEMS"
+    return
+  fi
+
+  if [ -f "$user_inherited_file" ]; then
+    printf '%s\n' "$user_inherited_file"
+    return
+  fi
+
+  [ -f "$bundled_inherited_file" ] || fail "no inherited-items file found: $bundled_inherited_file"
+  printf '%s\n' "$bundled_inherited_file"
+}
+
+load_shared_items() {
+  local items_file="$1"
+  local line
+  local reading_private=false
+
+  shared_items=()
+  private_items=()
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+
+    if [ "$line" = "[private]" ]; then
+      reading_private=true
+      continue
+    fi
+
+    if [ "$reading_private" = true ]; then
+      private_items+=("$line")
+    else
+      shared_items+=("$line")
+    fi
+  done < "$items_file"
+
+  [ "${#shared_items[@]}" -gt 0 ] || fail "no items listed in $items_file"
+}
+
+load_state_items() {
+  local items_file="$1"
+  local line
+
+  state_items=()
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+    state_items+=("$line")
+  done < "$items_file"
+
+  [ "${#state_items[@]}" -gt 0 ] || fail "no items listed in $items_file"
+}
+
+# A personal list must not merge two identities. These rows are refused in
+# either list, because the script cannot make them safe.
+refuse_credential_item() {
+  local item_name="$1"
+
+  case "$item_name" in
+    auth.json|installation_id|.codex-global-state.json|browser-profiles)
+      fail "refusing to carry $item_name: it holds a credential"
+      ;;
+  esac
+}
+
+# History belongs in the inherited list, where it is always symlinked. A
+# shared-list entry would copy it or link it silently, without the scenario
+# prompt.
+refuse_state_in_shared_list() {
+  local item_name="$1"
+
+  case "$item_name" in
+    sessions|session_index.jsonl|history.jsonl|shell_snapshots)
+      fail "refusing to carry $item_name in the shared list: it is session state. List it in inherited-items.txt instead."
+      ;;
+    *.sqlite|*.sqlite-*|*.db)
+      fail "refusing to carry $item_name in the shared list: it is session state. List it in inherited-items.txt instead."
+      ;;
+  esac
+}
+
+expand_user_path() {
+  local entered_path="$1"
+
+  case "$entered_path" in
+    "~") printf '%s\n' "$HOME" ;;
+    \~/*) printf '%s/%s\n' "$HOME" "${entered_path#"~/"}" ;;
+    /*) printf '%s\n' "$entered_path" ;;
+    *) printf '%s/%s\n' "$PWD" "$entered_path" ;;
+  esac
+}
+
+trim_trailing_slash() {
+  local path_value="$1"
+
+  if [ "$path_value" = "/" ]; then
+    printf '/\n'
+    return
+  fi
+
+  printf '%s\n' "${path_value%/}"
+}
+
+ask_yes_no() {
+  local prompt_text="$1"
+  local default_answer="$2"
+  local response
+
+  while true; do
+    if [ "$default_answer" = "y" ]; then
+      read -r -p "$prompt_text [Y/n] " response
+      response="${response:-y}"
+    else
+      read -r -p "$prompt_text [y/N] " response
+      response="${response:-n}"
+    fi
+
+    case "$response" in
+      y|Y|yes|YES) return 0 ;;
+      n|N|no|NO) return 1 ;;
+      *) printf 'Please answer yes or no.\n' >&2 ;;
+    esac
+  done
+}
+
+directory_mode() {
+  command stat -f '%Lp' "$1" 2>/dev/null \
+    || command stat -c '%a' "$1" 2>/dev/null \
+    || printf ''
+}
+
+secure_profile_dir() {
+  local target_dir="$1"
+  local current_mode
+
+  current_mode="$(directory_mode "$target_dir")"
+  command mkdir -p "$target_dir"
+
+  # `codex login` writes auth.json here later. At 755 any other account on the
+  # machine can read it, so tighten the directory now.
+  if [ "$(directory_mode "$target_dir")" != "700" ]; then
+    command chmod 700 "$target_dir"
+    if [ -n "$current_mode" ]; then
+      printf 'tightened the profile directory from %s to 700\n' "$current_mode"
+    fi
+  fi
+}
+
+target_path_is_usable() {
+  local target_dir="$1"
+
+  case "$target_dir" in
+    "" | / | //)
+      printf 'error: refusing to use %s as the target.\n' "${target_dir:-an empty path}" >&2
+      return 1
+      ;;
+  esac
+
+  if [ "$target_dir" = "$HOME" ]; then
+    printf 'error: refusing to use the home directory as the target.\n' >&2
+    return 1
+  fi
+
+  if [ -L "$target_dir" ]; then
+    printf 'error: the profile folder is a symlink.\n' >&2
+    return 1
+  fi
+
+  if [ -e "$target_dir" ] && [ ! -d "$target_dir" ]; then
+    printf 'error: the profile folder exists and is not a directory.\n' >&2
+    return 1
+  fi
+
+  return 0
+}
+
+read_target_directory() {
+  local entered_path
+  local candidate_dir
+
+  printf 'A relative path resolves against %s\n' "$PWD"
+
+  while true; do
+    read -r -p "Profile folder: " entered_path
+    entered_path="${entered_path:-}"
+
+    if [ -z "$entered_path" ]; then
+      printf 'error: the profile folder is required.\n' >&2
+      continue
+    fi
+
+    candidate_dir="$(expand_user_path "$entered_path")"
+    candidate_dir="$(trim_trailing_slash "$candidate_dir")"
+
+    if target_path_is_usable "$candidate_dir"; then
+      target_dir="$candidate_dir"
+      printf 'Profile: %s\n' "$target_dir"
+      return 0
+    fi
+
+    ask_yes_no "Enter a different profile folder?" y || fail "cancelled"
+  done
+}
+
+install_shared_item() {
+  local sync_mode="$1"
+  local source_dir="$2"
+  local target_dir="$3"
+  local item_name="$4"
+  local source_item="$source_dir/$item_name"
+  local target_item="$target_dir/$item_name"
+
+  if [ ! -e "$source_item" ] && [ ! -L "$source_item" ]; then
+    return 0
+  fi
+
+  # A real directory may hold work that is not in the source, so replacing it
+  # silently would lose data. Keep it and say so instead.
+  if [ -d "$target_item" ] && [ ! -L "$target_item" ]; then
+    printf 'kept: %s (delete the directory to refresh it)\n' "$item_name"
+    return 0
+  fi
+
+  if [ -e "$target_item" ] || [ -L "$target_item" ]; then
+    command rm -f "$target_item"
+  fi
+
+  case "$sync_mode" in
+    symlink)
+      command ln -s "$source_item" "$target_item"
+      printf 'linked: %s\n' "$item_name"
+      ;;
+    copy)
+      # -L dereferences the top-level link, because several source items are
+      # themselves symlinks into ~/.agents.
+      command cp -aL "$source_item" "$target_dir/"
+      printf 'copied: %s\n' "$item_name"
+      ;;
+    *)
+      fail "unknown synchronization mode: $sync_mode"
+      ;;
+  esac
+}
+
+state_item_has_unsaved_wal() {
+  local target_item="$1"
+
+  [ -f "$target_item-wal" ] && [ -s "$target_item-wal" ]
+}
+
+clear_stale_sqlite_sidecars() {
+  local target_item="$1"
+  local sidecar
+
+  for sidecar in "$target_item-wal" "$target_item-shm"; do
+    [ -e "$sidecar" ] || [ -L "$sidecar" ] || continue
+    command rm -f "$sidecar"
+    printf 'removed stale %s\n' "$(basename "$sidecar")"
+  done
+}
+
+# State items are always symlinked. Existing history in the target is the
+# profile's own, so keep it and point at the migration notes rather than
+# discarding it.
+install_state_item() {
+  local source_dir="$1"
+  local target_dir="$2"
+  local item_name="$3"
+  local source_item="$source_dir/$item_name"
+  local target_item="$target_dir/$item_name"
+
+  if [ ! -e "$source_item" ] && [ ! -L "$source_item" ]; then
+    return 0
+  fi
+
+  if [ -d "$target_item" ] && [ ! -L "$target_item" ] \
+    && [ -n "$(command ls -A "$target_item" 2>/dev/null)" ]; then
+    printf 'kept: %s (this profile has its own history; see references/inherit-existing.md)\n' "$item_name"
+    return 0
+  fi
+
+  if [ -f "$target_item" ] && [ ! -L "$target_item" ] && [ -s "$target_item" ]; then
+    printf 'kept: %s (this profile has its own history; see references/inherit-existing.md)\n' "$item_name"
+    return 0
+  fi
+
+  case "$item_name" in
+    *.sqlite|*.db)
+      if state_item_has_unsaved_wal "$target_item"; then
+        fail "refusing to link $item_name: $item_name-wal holds uncheckpointed data. Close the profile, then run: sqlite3 '$target_item' 'PRAGMA wal_checkpoint(TRUNCATE);'"
+      fi
+      clear_stale_sqlite_sidecars "$target_item"
+      ;;
+  esac
+
+  if [ -e "$target_item" ] || [ -L "$target_item" ]; then
+    command rm -f "$target_item"
+  fi
+
+  command ln -s "$source_item" "$target_item"
+  printf 'linked: %s\n' "$item_name"
+}
+
+# Copy the expiry check to a fixed path and print that path. An installed skill
+# lives in a plugin cache folder whose name carries the version, so a launch
+# function that calls the bundled copy breaks on the next plugin update.
+install_check_command() {
+  local bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  local target="$bin_dir/codex-profile-check"
+  command mkdir -p "$bin_dir" || return 1
+  if command cmp -s "$script_dir/codex-profile-check" "$target"; then
+    printf 'current: %s\n' "$target" >&2
+  else
+    command cp "$script_dir/codex-profile-check" "$target" || return 1
+    command chmod 755 "$target" || return 1
+    printf 'installed: %s\n' "$target" >&2
+  fi
+  printf '%s\n' "$target"
+}
+
+# Add or replace one managed block in the user's machine-local zsh file.
+# A linked ~/.zshrc belongs to a dotfiles repo, so the block goes in the file
+# that repo never owns. An unmanaged definition of the same command stops the
+# write, because zsh resolves the first definition and the new one would never run.
+install_shell_snippet() {
+  local snippet_name="$1"
+  local snippet_body="$2"
+  local rc_file="${ZDOTDIR:-$HOME}/.zshrc.local"
+
+  ask_yes_no "Add this to $rc_file?" n || return 0
+
+  if command python3 - "$rc_file" "$snippet_name" "$snippet_body" <<'PY'
+import os
+import re
+import sys
+import time
+
+rc_path, name, body = sys.argv[1], sys.argv[2], sys.argv[3]
+begin = f"# >>> {name} >>>"
+end = f"# <<< {name} <<<"
+command_name = name.split()[-1]
+
+try:
+    with open(rc_path, encoding="utf-8") as handle:
+        text = handle.read()
+except FileNotFoundError:
+    text = ""
+
+if begin in text and end in text:
+    start = text.index(begin)
+    stop = text.index(end) + len(end)
+    text = text[:start] + text[stop:]
+
+pattern = re.compile(
+    rf"^\s*(alias\s+{re.escape(command_name)}=|{re.escape(command_name)}\s*\(\)\s*\{{|function\s+{re.escape(command_name)}\b)",
+    re.MULTILINE,
+)
+conflicts = [number + 1 for number, line in enumerate(text.splitlines()) if pattern.match(line)]
+if conflicts:
+    print(
+        f"kept: {command_name} is defined outside the managed block at line(s) "
+        f"{', '.join(map(str, conflicts))}. Remove that definition first."
+    )
+    raise SystemExit(1)
+
+block = f"{begin}\n{body}\n{end}\n"
+if text and not text.endswith("\n"):
+    text += "\n"
+text = text.rstrip("\n") + "\n\n" + block
+
+mode = 0o644
+backup = rc_path + ".backup-" + time.strftime("%Y%m%d-%H%M%S")
+if os.path.exists(rc_path):
+    mode = os.stat(rc_path).st_mode & 0o777
+    with open(rc_path, encoding="utf-8") as handle:
+        original = handle.read()
+    with open(backup, "w", encoding="utf-8") as handle:
+        handle.write(original)
+    os.chmod(backup, 0o600)
+
+# A dotfiles manager may link this file into a repo. Replace the real file, so
+# the link survives and the change lands in the repo.
+real_path = os.path.realpath(rc_path)
+temporary = real_path + ".tmp"
+with open(temporary, "w", encoding="utf-8") as handle:
+    handle.write(text)
+os.chmod(temporary, mode)
+os.replace(temporary, real_path)
+print(f"updated {rc_path}")
+PY
+  then
+    return 0
+  fi
+
+  printf 'warning: the shell file was not changed.\n' >&2
+  return 1
+}
+
+run_auth_mode() {
+  local target_dir="$1"
+  local source_dir
+  local source_input
+  local source_auth
+  local target_auth
+
+  read -r -p "Source CODEX_HOME [$default_source_dir]: " source_input
+  source_input="${source_input:-$default_source_dir}"
+  source_dir="$(expand_user_path "$source_input")"
+  source_dir="$(trim_trailing_slash "$source_dir")"
+
+  source_auth="$source_dir/auth.json"
+  target_auth="$target_dir/auth.json"
+
+  [ -f "$source_auth" ] || fail "source has no auth.json: $source_auth"
+  [ "$source_dir" != "$target_dir" ] || fail "source and target directories are identical"
+
+  secure_profile_dir "$target_dir"
+
+  if [ -e "$target_auth" ] || [ -L "$target_auth" ]; then
+    ask_yes_no "The profile already has auth.json. Replace it?" n || fail "cancelled"
+    command cp -a "$target_auth" "$target_auth.previous"
+    command chmod 600 "$target_auth.previous"
+    printf 'previous credential kept at %s\n' "$target_auth.previous"
+  fi
+
+  umask 077
+  command cp "$source_auth" "$target_auth"
+  command chmod 600 "$target_auth"
+
+  if ! command python3 - "$target_auth" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    json.load(handle)
+PY
+  then
+    fail "the copied auth.json is not valid JSON"
+  fi
+
+  printf 'Copied auth.json from %s\n' "$source_auth"
+  printf 'The profile now holds a second copy of one credential. If Codex rotates\n'
+  printf 'the refresh token, the first home to refresh can log the other one out.\n'
+  printf 'Use codex login inside the profile when both must keep working.\n'
+
+  printf '\nCredential status:\n'
+  command "$script_dir/codex-profile-check" --gate "$target_dir" || true
+}
+
+run_config_mode() {
+  local target_dir="$1"
+  local source_dir
+  local source_input
+  local sync_mode
+  local sync_mode_input
+  local scenario_input
+  local inherit_state=false
+  local items_file
+  local inherited_file
+  local item_name
+
+  read -r -p "Source CODEX_HOME [$default_source_dir]: " source_input
+  source_input="${source_input:-$default_source_dir}"
+  source_dir="$(expand_user_path "$source_input")"
+  source_dir="$(trim_trailing_slash "$source_dir")"
+
+  [ -d "$source_dir" ] || fail "source directory does not exist: $source_dir"
+  [ "$source_dir" != "$target_dir" ] || fail "source and target directories are identical"
+
+  printf '\nChoose what this profile inherits:\n'
+  printf '  1) config only  The profile keeps its own sessions and history.\n'
+  printf '  2) everything   The profile shares the source sessions and history.\n'
+  printf 'Sharing history puts one account conversation history in this profile.\n'
+  printf 'Use it only for a second profile of your own.\n'
+  read -r -p "Scenario [2]: " scenario_input
+  scenario_input="${scenario_input:-2}"
+
+  case "$scenario_input" in
+    1|config) inherit_state=false ;;
+    2|everything|inherit) inherit_state=true ;;
+    *) fail "choose 1, 2, config, or everything" ;;
+  esac
+
+  items_file="$(resolve_items_file)"
+  load_shared_items "$items_file"
+  printf 'Config items come from %s\n' "$items_file"
+
+  if [ "$inherit_state" = true ]; then
+    inherited_file="$(resolve_inherited_file)"
+    load_state_items "$inherited_file"
+    printf 'State items come from %s\n' "$inherited_file"
+  fi
+
+  printf '\nChoose the config synchronization mode:\n'
+  printf '  1) symlink  Share live config items.\n'
+  printf '  2) copy     Create a config snapshot.\n'
+  read -r -p "Mode [1]: " sync_mode_input
+  sync_mode_input="${sync_mode_input:-1}"
+
+  case "$sync_mode_input" in
+    1|symlink) sync_mode="symlink" ;;
+    2|copy) sync_mode="copy" ;;
+    *) fail "choose 1, 2, symlink, or copy" ;;
+  esac
+
+  if [ "${#private_items[@]}" -gt 0 ]; then
+    printf '\nThe items marked private are: %s\n' "${private_items[*]}"
+    if ask_yes_no "Also carry the private items?" n; then
+      shared_items+=("${private_items[@]}")
+    fi
+  fi
+
+  secure_profile_dir "$target_dir"
+  printf '\nCreating %s config at %s\n\n' "$sync_mode" "$target_dir"
+
+  for item_name in "${shared_items[@]}"; do
+    refuse_credential_item "$item_name"
+    refuse_state_in_shared_list "$item_name"
+    install_shared_item "$sync_mode" "$source_dir" "$target_dir" "$item_name"
+  done
+
+  # State items are always symlinked. A copied rollout tree diverges the
+  # moment either profile runs.
+  for item_name in ${state_items+"${state_items[@]}"}; do
+    refuse_credential_item "$item_name"
+    install_state_item "$source_dir" "$target_dir" "$item_name"
+  done
+
+  if [ -f "$target_dir/auth.json" ]; then
+    printf '\nThis profile has its own auth.json.\n'
+  else
+    printf '\nThis profile holds no auth.json.\n'
+    printf 'Log in inside it once: CODEX_HOME=%q codex login\n' "$target_dir"
+  fi
+}
+
+[ -t 0 ] || fail "run this script from an interactive terminal"
+
+printf 'Codex profile setup\n\n'
+printf 'A profile folder holds auth.json and config.\n'
+printf 'The two modes are independent. You can run them in either order.\n\n'
+
+printf 'Choose a setup mode:\n'
+printf '  1) auth     Copy a CODEX_HOME auth.json into the profile.\n'
+printf '  2) config   Carry config and history into the profile.\n'
+read -r -p "Mode [1]: " setup_mode_input
+setup_mode_input="${setup_mode_input:-1}"
+
+case "$setup_mode_input" in
+  1|auth) setup_mode="auth" ;;
+  2|config) setup_mode="config" ;;
+  *) fail "choose 1, 2, auth, or config" ;;
+esac
+
+read_target_directory
+
+if [ "$setup_mode" = "auth" ]; then
+  run_auth_mode "$target_dir"
+else
+  run_config_mode "$target_dir"
+fi
+
+printf '\nSetup complete.\n'
+printf 'Launch command:\n  CODEX_HOME=%q codex\n' "$target_dir"
+
+alias_name="${target_dir##*/}"
+while [ "${alias_name#.}" != "$alias_name" ]; do
+  alias_name="${alias_name#.}"
+done
+
+case "$alias_name" in
+  codex) alias_name="" ;;
+  codex-*) : ;;
+  *) alias_name="codex-$alias_name" ;;
+esac
+
+if [[ "$alias_name" =~ ^codex-[[:alnum:]][[:alnum:]_.-]*$ ]]; then
+  if ask_yes_no "Emit a launch function that checks expiry first, instead of an alias?" n; then
+    check_command="$(install_check_command)" || fail "could not install codex-profile-check"
+    check_path="$(printf '%q' "$check_command")"
+    target_path="$(printf '%q' "$target_dir")"
+    snippet_body="$(printf '%s() {\n  %s --quiet --ask %s || return 1\n  CODEX_HOME=%s codex "$@"\n}' \
+      "$alias_name" "$check_path" "$target_path" "$target_path")"
+    printf 'Optional shell function (checks expiry, then launches):\n%s\n' "$snippet_body"
+  else
+    snippet_body="alias $alias_name='CODEX_HOME=$target_dir codex'"
+    printf 'Optional shell alias:\n  %s\n' "$snippet_body"
+  fi
+  install_shell_snippet "codex-profile $alias_name" "$snippet_body"
+fi

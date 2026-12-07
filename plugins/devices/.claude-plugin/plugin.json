@@ -1,0 +1,14 @@
+{
+  "name": "devices",
+  "description": "Device setup: Syncthing folder repair and the Keychron Nape Pro trackball.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "syncthing",
+    "nape",
+    "keychron"
+  ]
+}

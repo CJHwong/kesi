@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+input=$(cat)
+
+# One jq for all the scalars: a tick fires several times a second, so each
+# avoided subprocess is worth more than the tidier one-field-per-call form.
+IFS=$'\t' read -r model model_id effort thinking transcript session_id rate_limits_state < <(echo "$input" | jq -r '[
+  (.model.display_name // "?"),
+  (.model.id // ""),
+  (.effort.level // ""),
+  ((.thinking.enabled // false) | tostring),
+  (.transcript_path // ""),
+  (.session_id // ""),
+  (if .rate_limits == null then "absent" else "present" end)
+] | @tsv')
+
+project=$(basename "$(echo "$input" | jq -r '.workspace.project_dir // .cwd')")
+branch=$(git --git-dir="$(echo "$input" | jq -r '.workspace.project_dir // .cwd')/.git" --no-optional-locks symbolic-ref --short HEAD 2>/dev/null)
+cache_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/_statusline"
+mkdir -p "$cache_dir"
+
+# A first-party Anthropic model: the cost Claude Code reports is real billing.
+# Anything else is being served by a third party (ollama, a gateway, a proxy)
+# while the CLI still prices it off Anthropic's table — see `price_from_registry`.
+case "$model_id" in
+  ""|*[Cc]laude*|*anthropic*|*ANTHROPIC*) first_party=true ;;
+  *) first_party=false ;;
+esac
+
+# Rate limits: account-wide, cached globally. Prefer incoming; fall back to
+# cached only while its resets_at is still in the future.
+rate_cache="$cache_dir/_rate_limits.json"
+rate_current=$(echo "$input" | jq '{
+  h5: .rate_limits.five_hour.used_percentage,
+  h5_reset: .rate_limits.five_hour.resets_at,
+  d7: .rate_limits.seven_day.used_percentage,
+  d7_reset: .rate_limits.seven_day.resets_at
+}')
+now_epoch=$(date +%s)
+if [ -f "$rate_cache" ]; then
+  rate_merged=$(jq -n --argjson a "$rate_current" --slurpfile b "$rate_cache" --argjson now "$now_epoch" '
+    ($b[0]) as $c |
+    (if (($c.h5_reset // 0) > $now) then $c else $c + {h5: null, h5_reset: null} end) as $c |
+    (if (($c.d7_reset // 0) > $now) then $c else $c + {d7: null, d7_reset: null} end) as $c |
+    {
+      h5: ($a.h5 // $c.h5),
+      h5_reset: ($a.h5_reset // $c.h5_reset),
+      d7: ($a.d7 // $c.d7),
+      d7_reset: ($a.d7_reset // $c.d7_reset)
+    }')
+else
+  rate_merged="$rate_current"
+fi
+printf '%s' "$rate_merged" > "$rate_cache.tmp" && mv "$rate_cache.tmp" "$rate_cache"
+
+# Append each distinct reading with its time. The cache keeps only the latest
+# value, which cannot show how fast a limit window is being consumed.
+rate_log="$cache_dir/_rate_limits.log"
+rate_reading=$(echo "$rate_current" | jq -c 'select(.h5 != null or .d7 != null)')
+if [ -n "$rate_reading" ]; then
+  last_logged=$(tail -n 1 "$rate_log" 2>/dev/null)
+  if [ "$rate_reading" != "${last_logged%,\"ts\":*}}" ]; then
+    printf '%s\n' "${rate_reading%\}},\"ts\":$now_epoch}" >> "$rate_log"
+  fi
+fi
+
+h5=$(echo "$rate_merged" | jq -r '.h5 // "–" | if type == "number" then round | tostring else . end')
+d7=$(echo "$rate_merged" | jq -r '.d7 // "–" | if type == "number" then round | tostring else . end')
+h5_reset=$(echo "$rate_merged" | jq -r '.h5_reset // empty')
+d7_reset=$(echo "$rate_merged" | jq -r '.d7_reset // empty')
+
+# A third-party endpoint reports no rate_limits at all, so the whole section
+# would render as two dashes forever. Hide it there rather than show furniture.
+# First-party sessions keep the cache fallback, which covers the odd tick that
+# arrives without the field — hiding on *that* would make the section flicker.
+show_rate=true
+if [ "$first_party" = false ] && [ "$rate_limits_state" = absent ]; then
+  show_rate=false
+fi
+
+# Cumulative session fields (cost/duration/lines) are merged with a per-session
+# cache via max so they survive a transient 0 at resume. Context-window state
+# (ctx/in_tok/out_tok/exceeds_200k) is NOT cumulative — it drops after /compact —
+# so those are taken from the live payload, never the stale cached peak.
+cache_file=""
+current=$(echo "$input" | jq '{
+  cost: (.cost.total_cost_usd // 0),
+  dur: (.cost.total_duration_ms // 0),
+  api_dur: (.cost.total_api_duration_ms // 0),
+  lines_add: (.cost.total_lines_added // 0),
+  lines_del: (.cost.total_lines_removed // 0),
+  in_tok: (.context_window.total_input_tokens // 0),
+  out_tok: (.context_window.total_output_tokens // 0),
+  ctx: (.context_window.used_percentage // 0),
+  exceeds_200k: (.exceeds_200k_tokens // false)
+}')
+
+if [ -n "$session_id" ]; then
+  cache_file="$cache_dir/${session_id}.json"
+fi
+
+# Read through jq rather than cat so a truncated or corrupt cache file is caught
+# here instead of failing every later --argjson and shredding the whole line.
+cached="{}"
+if [ -n "$cache_file" ] && [ -f "$cache_file" ]; then
+  cached=$(jq -c . "$cache_file" 2>/dev/null) || cached="{}"
+  [ -z "$cached" ] && cached="{}"
+fi
+
+# ---------------------------------------------------------------------------
+# Third-party model pricing, from OpenRouter's public model registry.
+#
+# Claude Code computes total_cost_usd from Anthropic's price table even when
+# Anthropic is not serving the model. Measured on a real ollama session
+# (deepseek-v4-flash:cloud, 90 API calls, 6.67M input tokens): the CLI reported
+# $37.90 against an actual $0.96, a 39.5x overstatement. So for a third-party
+# model the figure is replaced with tokens x that model's published rates.
+#
+# Tokens come from the transcript, NOT the payload. `context_window` describes
+# the *current* context, not the session: on the session that wrote this, it read
+# 82,931 input tokens against a true cumulative 1,178,264, and it drops back down
+# after every /compact. The transcript is the only cumulative record.
+# ---------------------------------------------------------------------------
+PRICING_URL="https://openrouter.ai/api/v1/models"
+pricing_dir="$cache_dir/pricing"
+pricing_file="$pricing_dir/openrouter.json"
+# Seconds. 0 refreshes on every tick, negative never expires.
+pricing_ttl="${STATUSLINE_PRICING_TTL_SECONDS:-604800}"
+
+# Age of a path in seconds. Fails when it doesn't exist. BSD stat, then GNU.
+path_age() {
+  local mtime
+  mtime=$(stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null)
+  [ -n "$mtime" ] || return 1
+  echo $(( $(date +%s) - mtime ))
+}
+
+# Refresh the registry in a detached child. A statusline tick fires several
+# times a second and must never block on the network, so the tick always reads
+# whatever is already on disk — a stale table beats a frozen prompt. The lock is
+# a directory because mkdir is atomic; one left behind by a killed fetch is
+# cleared after 5 minutes.
+refresh_registry_if_stale() {
+  local age lock_age lock="$pricing_dir/.refresh.lock"
+  if age=$(path_age "$pricing_file"); then
+    [ "$pricing_ttl" -lt 0 ] && return
+    [ "$age" -le "$pricing_ttl" ] && return
+  fi
+  mkdir -p "$pricing_dir" 2>/dev/null || return
+  if lock_age=$(path_age "$lock"); then
+    [ "$lock_age" -gt 300 ] && rmdir "$lock" 2>/dev/null
+  fi
+  mkdir "$lock" 2>/dev/null || return
+  nohup bash -c '
+    tmp="$1.tmp.$$"
+    if curl -fsS --max-time 20 -A statusline-command.sh "$2" -o "$tmp" 2>/dev/null &&
+       jq -e "(.data | type) == \"array\" and (.data | length) > 0" "$tmp" >/dev/null 2>&1; then
+      mv "$tmp" "$1"
+    fi
+    rm -f "$tmp"
+    rmdir "$3" 2>/dev/null
+  ' _ "$pricing_file" "$PRICING_URL" "$lock" >/dev/null 2>&1 &
+}
+
+# Fold the session's cumulative token buckets out of the transcript, resuming
+# from a byte offset so a multi-megabyte JSONL is parsed once, not every tick.
+#
+# One API response is written to several lines (one per content block), so the
+# lines must be deduped or the totals run ~2x high. The key is `requestId` when
+# present and `message.id` otherwise: a third-party endpoint emits no requestId
+# at all, and grouping 90 calls under a single null would have priced one of them.
+#
+# Only whole lines are consumed. Claude Code appends while this reads, so the
+# tail can end mid-line; that fragment is left for the next tick.
+accumulate_tokens() {
+  local transcript="$1" prior="$2"
+  local offset size chunk total partial complete fresh
+
+  offset=$(echo "$prior" | jq -r '.tok_offset // 0')
+  size=$(wc -c < "$transcript" 2>/dev/null | tr -d ' ')
+  case "$size" in ''|*[!0-9]*) echo "$prior"; return ;; esac
+
+  # Shrunk means a different file wears this session's name. Start over.
+  if [ "$size" -lt "$offset" ]; then
+    prior=$(echo "$prior" | jq '. + {tok_offset: 0, tok_in: 0, tok_out: 0, tok_cread: 0, tok_cwrite: 0, tok_seen: []}')
+    offset=0
+  fi
+  if [ "$size" -le "$offset" ]; then echo "$prior"; return; fi
+
+  chunk=$(mktemp "${TMPDIR:-/tmp}/statusline.XXXXXX") || { echo "$prior"; return; }
+  tail -c "+$((offset + 1))" "$transcript" > "$chunk" 2>/dev/null
+  total=$(wc -c < "$chunk" | tr -d ' ')
+  if [ -n "$(tail -c 1 "$chunk")" ]; then
+    # No trailing newline: the last line is still being written.
+    partial=$(tail -n 1 "$chunk" | wc -c | tr -d ' ')
+    complete=$(( total - partial ))
+  else
+    complete=$total
+  fi
+  if [ "$complete" -le 0 ]; then rm -f "$chunk"; echo "$prior"; return; fi
+
+  fresh=$(head -c "$complete" "$chunk" | jq -s \
+    --argjson prior "$prior" --argjson offset "$((offset + complete))" '
+      ($prior.tok_seen // []) as $seen
+      | [ .[]
+          | select(type == "object")
+          | select(.message.usage != null)
+          | {id: (.requestId // .message.id // ""), u: .message.usage} ]
+        | map(select(. as $row | $row.id != "" and ($seen | index($row.id)) == null))
+        | group_by(.id) | map(.[0]) as $new
+      | {
+          tok_offset: $offset,
+          tok_in:     (($prior.tok_in     // 0) + ([$new[].u.input_tokens                // 0] | add // 0)),
+          tok_out:    (($prior.tok_out    // 0) + ([$new[].u.output_tokens               // 0] | add // 0)),
+          tok_cread:  (($prior.tok_cread  // 0) + ([$new[].u.cache_read_input_tokens     // 0] | add // 0)),
+          tok_cwrite: (($prior.tok_cwrite // 0) + ([$new[].u.cache_creation_input_tokens // 0] | add // 0)),
+          tok_seen:   (($seen + [$new[].id]) | .[-256:])
+        }' 2>/dev/null)
+  rm -f "$chunk"
+
+  if [ -n "$fresh" ]; then
+    echo "$prior" | jq --argjson fresh "$fresh" '. + $fresh'
+  else
+    echo "$prior"
+  fi
+}
+
+# USD for the four token buckets at this model's published rates, or nothing at
+# all when the model isn't in the registry — a silent miss beats a confident
+# figure derived from the wrong vendor's table.
+#
+# Registry keys are `vendor/model`; the vendor prefix is stripped so a bare name
+# from the payload matches. `:cloud` and a trailing snapshot date are folded off
+# in specificity order, which is what resolves e.g. `deepseek-v4-flash:cloud`.
+#
+# Cache rates fall back to the *prompt* rate, never to zero: most entries publish
+# no write rate, and for those a cache write really is billed as ordinary input.
+# A published 0 is honoured as free.
+price_from_registry() {
+  local id="$1" tin="$2" tout="$3" tcread="$4" tcwrite="$5"
+  [ -s "$pricing_file" ] || return 1
+  jq -rn --slurpfile registry "$pricing_file" --arg id "$id" \
+    --argjson tok "{\"in\":$tin,\"out\":$tout,\"cread\":$tcread,\"cwrite\":$tcwrite}" '
+    def rate: if . == null then null else (try tonumber catch null) end;
+    def candidates:
+      ([.] + (if test(":cloud$") then [sub(":cloud$"; "")] else [] end))
+      | [ .[] | ., sub("-(\\d{4}-\\d{2}-\\d{2}|\\d{8})$"; "") ]
+      | reduce .[] as $name ([]; if index($name) then . else . + [$name] end);
+
+    [ ($registry[0].data // [])[]
+      | select(type == "object") | select(.pricing != null)
+      | {name: ((.id // "") | sub("^[^/]+/"; "")), price: .pricing} ] as $index
+    | first(
+        ($id | candidates)[] as $name
+        | [ $index[] | select(.name == $name) ] as $matches
+        | ( [ $matches[] | select((((.price.prompt | rate) // 0) > 0) or (((.price.completion | rate) // 0) > 0)) ]
+            + $matches )[0]
+        | select(. != null)
+      ) as $hit
+    | ($hit.price) as $p
+    | (($p.prompt | rate) // 0) as $prompt
+    | (($p.completion | rate) // 0) as $completion
+    | (($p.input_cache_read | rate) // $prompt) as $cread
+    | (($p.input_cache_write | rate) // $prompt) as $cwrite
+    | select([$prompt, $completion, $cread, $cwrite] | map(. < 0) | any | not)
+    | ($tok.in * $prompt + $tok.out * $completion + $tok.cread * $cread + $tok.cwrite * $cwrite)
+    | select(. == . and . > 0)' 2>/dev/null
+}
+
+estimated_cost=""
+if [ "$first_party" = false ] && [ -n "$transcript" ] && [ -f "$transcript" ]; then
+  refresh_registry_if_stale
+  cached=$(accumulate_tokens "$transcript" "$cached")
+  estimated_cost=$(price_from_registry "$model_id" \
+    "$(echo "$cached" | jq -r '.tok_in // 0')" \
+    "$(echo "$cached" | jq -r '.tok_out // 0')" \
+    "$(echo "$cached" | jq -r '.tok_cread // 0')" \
+    "$(echo "$cached" | jq -r '.tok_cwrite // 0')")
+fi
+
+merged=$(jq -n --argjson a "$current" --argjson c "$cached" '
+  $c + {
+    cost: ([$a.cost, ($c.cost // 0)] | max),
+    dur: ([$a.dur, ($c.dur // 0)] | max),
+    api_dur: ([$a.api_dur, ($c.api_dur // 0)] | max),
+    lines_add: ([$a.lines_add, ($c.lines_add // 0)] | max),
+    lines_del: ([$a.lines_del, ($c.lines_del // 0)] | max),
+    in_tok: $a.in_tok,
+    out_tok: $a.out_tok,
+    ctx: $a.ctx,
+    exceeds_200k: $a.exceeds_200k
+  }')
+
+if [ -n "$cache_file" ]; then
+  printf '%s' "$merged" > "$cache_file.tmp" && mv "$cache_file.tmp" "$cache_file"
+fi
+
+# ---------------------------------------------------------------------------
+# Lifetime cost of a first-party session, priced from the transcripts.
+#
+# total_cost_usd restarts from zero in every process: `claude --resume` starts
+# a new count. The max-merge above then pins the display at the largest single
+# run, so it neither moves nor shows the lifetime figure. The transcripts are
+# the only record that spans every run, subagents included
+# (<session>/subagents/**/*.jsonl).
+#
+# A session transcript can reach gigabytes, so the fold runs detached and keeps
+# one byte offset per file: each byte is parsed once, and a tick only reads the
+# result. One API response repeats its usage on several lines; it is counted
+# once per requestId (message.id when there is none).
+#
+# Prices are USD per million tokens: input, output, cache read, 5m cache write,
+# 1h cache write. Fast mode bills 2x. Haiku 5.5 bills 5x when the prompt
+# exceeds 100K tokens; its cache rates are the standard 0.1x / 1.25x / 2x of
+# input. A model missing here is reported as unpriced, never guessed.
+# ---------------------------------------------------------------------------
+LIFETIME_PY=$(cat <<'PY'
+import fcntl, json, os, sys
+from pathlib import Path
+
+PRICES = {
+    "claude-fable-5-2":  (8.00, 40.00, 0.20, 10.00, 16.00),
+    "claude-mythos-5-2": (8.00, 40.00, 0.20, 10.00, 16.00),
+    "claude-opus-5-5":   (4.00, 20.00, 0.20, 5.00, 8.00),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10, 2.50, 4.00),
+    "claude-haiku-5-5":  (0.10, 0.50, 0.01, 0.125, 0.20),
+}
+FAST_MULTIPLIER = 2.0
+LONG_PROMPT = {"claude-haiku-5-5": (100_000, 5.0)}
+RECENT_IDS = 512
+BUCKETS = ("in", "out", "cread", "w5m", "w1h")
+
+# Resolved, because each file's offset is keyed by its path: a relative and an
+# absolute spelling of one file would otherwise fold it twice.
+transcript, out_path = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+
+
+def load_state():
+    try:
+        return json.loads(out_path.read_text())
+    except (OSError, ValueError):
+        return {"files": {}, "buckets": {}}
+
+
+def session_files():
+    sub_dir = transcript.with_suffix("")
+    extra = sorted(sub_dir.rglob("*.jsonl")) if sub_dir.is_dir() else []
+    return [transcript] + extra
+
+
+def usage_tokens(usage):
+    split = usage.get("cache_creation") or {}
+    w1h = split.get("ephemeral_1h_input_tokens", 0) or 0
+    w5m = (usage.get("cache_creation_input_tokens", 0) or 0) - w1h
+    return {
+        "in": usage.get("input_tokens", 0) or 0,
+        "out": usage.get("output_tokens", 0) or 0,
+        "cread": usage.get("cache_read_input_tokens", 0) or 0,
+        "w5m": max(w5m, 0),
+        "w1h": w1h,
+    }
+
+
+def bucket_key(model, usage, tokens):
+    speed = usage.get("speed") or "standard"
+    prompt = tokens["in"] + tokens["cread"] + tokens["w5m"] + tokens["w1h"]
+    threshold = LONG_PROMPT.get(model, (None,))[0]
+    tier = "long" if threshold and prompt > threshold else "base"
+    return f"{model}|{speed}|{tier}"
+
+
+def fold_line(raw, recent, buckets):
+    if b'"usage"' not in raw:
+        return
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return
+    message = record.get("message")
+    if record.get("type") != "assistant" or not isinstance(message, dict):
+        return
+    usage = message.get("usage")
+    request_id = record.get("requestId") or message.get("id")
+    if not usage or not request_id or request_id in recent:
+        return
+    recent.append(request_id)
+    tokens = usage_tokens(usage)
+    if not any(tokens.values()):
+        return
+    key = bucket_key(message.get("model") or "?", usage, tokens)
+    bucket = buckets.setdefault(key, dict.fromkeys(BUCKETS, 0))
+    for name in BUCKETS:
+        bucket[name] += tokens[name]
+
+
+def fold_file(path, file_state, buckets):
+    size = path.stat().st_size
+    if size < file_state["offset"]:
+        print(f"statusline: {path} shrank, re-reading it", file=sys.stderr)
+        file_state.update(offset=0, recent=[])
+    recent = file_state["recent"]
+    with open(path, "rb") as handle:
+        handle.seek(file_state["offset"])
+        for raw in handle:
+            if not raw.endswith(b"\n"):
+                break  # Claude Code is still writing this line.
+            file_state["offset"] += len(raw)
+            fold_line(raw, recent, buckets)
+            del recent[:-RECENT_IDS]
+
+
+def price(buckets):
+    total, unpriced = 0.0, {}
+    for key, tokens in buckets.items():
+        model, speed, tier = key.split("|")
+        rates = PRICES.get(model)
+        if rates is None:
+            unpriced[model] = unpriced.get(model, 0) + sum(tokens.values())
+            continue
+        factor = FAST_MULTIPLIER if speed == "fast" else 1.0
+        if tier == "long":
+            factor *= LONG_PROMPT[model][1]
+        per_mtok = sum(tokens[name] * rate for name, rate in zip(BUCKETS, rates))
+        total += per_mtok * factor / 1_000_000
+    return total, unpriced
+
+
+def main():
+    lock = open(f"{out_path}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return  # Another fold of this session is running.
+    state = load_state()
+    for path in session_files():
+        file_state = state["files"].setdefault(str(path), {"offset": 0, "recent": []})
+        try:
+            fold_file(path, file_state, state["buckets"])
+        except OSError as error:
+            print(f"statusline: skip {path}: {error}", file=sys.stderr)
+    state["cost"], state["unpriced"] = price(state["buckets"])
+    tmp = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, out_path)
+
+
+main()
+PY
+)
+
+lifetime_file=""
+if [ "$first_party" = true ] && [ -n "$session_id" ] && [ -n "$transcript" ] \
+   && [ -f "$transcript" ] && command -v python3 >/dev/null 2>&1; then
+  lifetime_file="$cache_dir/${session_id}.lifetime.json"
+fi
+
+# Start a detached fold at most every 15 seconds. The flock inside the fold
+# keeps a slow first pass over a huge transcript from running twice.
+refresh_lifetime_cost() {
+  local stamp="$lifetime_file.spawned" age
+  if age=$(path_age "$stamp") && [ "$age" -lt 15 ]; then return; fi
+  touch "$stamp" 2>/dev/null || return
+  nohup python3 -c "$LIFETIME_PY" "$transcript" "$lifetime_file" \
+    >/dev/null 2>>"$cache_dir/lifetime-errors.log" &
+}
+
+lifetime_cost=""
+lifetime_unpriced=false
+if [ -n "$lifetime_file" ]; then
+  refresh_lifetime_cost
+  if [ -s "$lifetime_file" ]; then
+    IFS=$'\t' read -r lifetime_cost lifetime_unpriced < <(jq -r \
+      '[(.cost // empty | . * 100 | round | . / 100), ((.unpriced // {}) | length > 0)] | @tsv' \
+      "$lifetime_file" 2>/dev/null)
+  fi
+fi
+
+cost=$(echo "$merged" | jq -r '.cost | . * 100 | round | . / 100')
+ctx=$(echo "$merged" | jq -r '.ctx | round')
+exceeds_200k=$(echo "$merged" | jq -r '.exceeds_200k')
+lines_add=$(echo "$merged" | jq -r '.lines_add')
+lines_del=$(echo "$merged" | jq -r '.lines_del')
+dur=$(echo "$merged" | jq -r '.dur')
+api_dur=$(echo "$merged" | jq -r '.api_dur')
+in_tok=$(echo "$merged" | jq -r '.in_tok')
+out_tok=$(echo "$merged" | jq -r '.out_tok')
+
+fmt_duration() {
+  local ms="$1" total_mins days hrs mins
+  total_mins=$(( ms / 60000 ))
+  days=$(( total_mins / 1440 ))
+  hrs=$(( (total_mins % 1440) / 60 ))
+  mins=$(( total_mins % 60 ))
+  if [ "$days" -gt 0 ]; then echo "${days}d${hrs}h${mins}m"
+  elif [ "$hrs" -gt 0 ]; then echo "${hrs}h${mins}m"
+  else echo "${mins}m"; fi
+}
+
+fmt_tokens() {
+  local val="$1"
+  if [ "$val" -ge 1000000 ]; then
+    printf "%.1fM" "$(echo "$val" | awk '{printf "%.1f", $1/1000000}')"
+  elif [ "$val" -ge 1000 ]; then
+    printf "%.1fk" "$(echo "$val" | awk '{printf "%.1f", $1/1000}')"
+  else
+    printf "%s" "$val"
+  fi
+}
+
+elapsed=$(fmt_duration "$dur")
+api_elapsed=$(fmt_duration "$api_dur")
+
+# Colors
+G='\033[32m' Y='\033[33m' R='\033[31m' BR='\033[1;31m'  # pct thresholds
+X='\033[0m'                              # reset
+CYAN='\033[36m'                          # model
+MAG='\033[35m'                           # repo/branch
+BLUE='\033[34m'                          # uptime
+YEL='\033[33m'                           # cost
+D='\033[90m'                             # labels/separators
+
+fmt_reset_countdown() {
+  local epoch="$1"
+  if [ -z "$epoch" ]; then printf "${D}–${X}"; return; fi
+  local now diff h m
+  now=$(date +%s)
+  diff=$(( epoch - now ))
+  if [ "$diff" -le 0 ]; then printf "${G}now${X}"; return; fi
+  h=$(( diff / 3600 ))
+  m=$(( (diff % 3600) / 60 ))
+  if [ "$h" -gt 0 ]; then printf "${D}%dh%dm${X}" "$h" "$m"
+  else printf "${D}%dm${X}" "$m"; fi
+}
+
+fmt_reset_date() {
+  local epoch="$1"
+  if [ -z "$epoch" ]; then printf "${D}–${X}"; return; fi
+  if [ "$epoch" -le "$(date +%s)" ] 2>/dev/null; then printf "${G}now${X}"; return; fi
+  printf "${D}%s${X}" "$(date -r "$epoch" '+%a %H:%M')"
+}
+
+color_pct() {
+  local val="$1"
+  [ "$val" = "–" ] && printf "${D}–%%${X}" && return
+  if [ "$val" -ge 80 ]; then printf "${R}%s%%${X}" "$val"
+  elif [ "$val" -ge 50 ]; then printf "${Y}%s%%${X}" "$val"
+  else printf "${G}%s%%${X}" "$val"; fi
+}
+
+color_ctx() {
+  local val="$1" over="$2"
+  [ "$over" = "true" ] && printf "${BR}%s%%${X}" "$val" && return
+  color_pct "$val"
+}
+
+wt_name=$(echo "$input" | jq -r '.worktree.name // empty')
+wt_branch=$(echo "$input" | jq -r '.worktree.branch // empty')
+
+if [ -n "$wt_name" ]; then
+  # In worktree mode, resolve actual repo name from git's commondir
+  proj_dir=$(echo "$input" | jq -r '.workspace.project_dir // .cwd')
+  orig=$(basename "$(dirname "$(git -C "$proj_dir" rev-parse --git-common-dir 2>/dev/null)")")
+  repo="${orig:-$project}[wt:${wt_name}]"
+else
+  repo="${project}"
+  [ -n "$branch" ] && repo="${project}:${branch}"
+fi
+
+model_display="${CYAN}${model}${X}"
+if [ "$thinking" = "true" ] && [ -n "$effort" ]; then
+  model_display="${CYAN}${model}${X} ${Y}${effort}${X}"
+fi
+
+# A window the account does not report is absence, not zero. Claude Ultra
+# removed the 5-hour limit, so a first-party payload can carry seven_day alone;
+# drawing "5h:–%→–" there is furniture that describes nothing. The cache
+# fallback above already covers a one-tick omission, so a window is dropped
+# only when it is genuinely gone.
+rate_part=""
+if [ "$show_rate" = true ]; then
+  if [ "$h5" != "–" ]; then
+    rate_part+=$(printf "5h:%b${D}→${X}%b ${D}│${X} " \
+      "$(color_pct "$h5")" "$(fmt_reset_countdown "$h5_reset")")
+  fi
+  if [ "$d7" != "–" ]; then
+    rate_part+=$(printf "7d:%b${D}→${X}%b ${D}│${X} " \
+      "$(color_pct "$d7")" "$(fmt_reset_date "$d7_reset")")
+  fi
+fi
+
+# A `~` marks a cost derived from the registry rather than reported by the CLI.
+# A third-party model missing from the registry shows nothing rather than the
+# CLI's Anthropic-priced figure, which would be wrong by orders of magnitude.
+# A first-party session shows its lifetime cost once the first fold finishes;
+# `+?` marks tokens from a model the price table does not cover.
+if [ "$first_party" = true ] && [ -n "$lifetime_cost" ]; then
+  unpriced_mark=""
+  [ "$lifetime_unpriced" = true ] && unpriced_mark="+?"
+  cost_part="${YEL}\$${lifetime_cost}${unpriced_mark}${X}"
+elif [ "$first_party" = true ]; then
+  cost_part="${YEL}\$${cost}${X}"
+elif [ -n "$estimated_cost" ]; then
+  cost_part="${YEL}~\$$(echo "$estimated_cost" | awk '{printf ($1 >= 1 ? "%.2f" : "%.3f"), $1}')${X}"
+else
+  cost_part="${D}\$?${X}"
+fi
+
+printf "%b ${D}│${X} %bctx:%b ${D}↑${X}%s ${D}↓${X}%s ${D}│${X} %b ${D}│${X} ${BLUE}up:%s api:%s${X} ${D}│${X} ${G}+%s${X}${D}/${X}${R}-%s${X} ${D}│${X} ${MAG}%s${X}" \
+  "$model_display" \
+  "$rate_part" \
+  "$(color_ctx "$ctx" "$exceeds_200k")" "$(fmt_tokens "$in_tok")" "$(fmt_tokens "$out_tok")" \
+  "$cost_part" \
+  "$elapsed" "$api_elapsed" \
+  "$lines_add" "$lines_del" \
+  "$repo"

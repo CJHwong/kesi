@@ -1,0 +1,18 @@
+{
+  "name": "distill",
+  "version": "0.1.0",
+  "description": "Pipeline that distills insights from any URL data source (browser history, bookmark exports, CSV/URL dumps) into a tagged Obsidian knowledge base.",
+  "author": {
+    "name": "Hoss"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "distill",
+    "shortDescription": "Distill URLs into an Obsidian vault.",
+    "longDescription": "Pipeline that distills insights from any URL data source (browser history, bookmark exports, CSV/URL dumps) into a tagged Obsidian knowledge base.",
+    "developerName": "Hoss",
+    "category": "Productivity",
+    "capabilities": [],
+    "defaultPrompt": "Help me use the distill skills."
+  }
+}

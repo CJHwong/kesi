@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: force-cudnn-attention
+expected_outcome: |
+  Plans with Amdahl first, warns about output change in few-step models, A/B on product path, and notes the measured negative result.

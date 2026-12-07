@@ -1,0 +1,12 @@
+# Example of ~/.config/mosh-tailcat/hosts, on each client.
+#
+# One line per host: "<ssh-alias> <tailcat-address>". The alias must also be
+# a Host in ~/.ssh/config, because mosh-tailcat starts mosh-server over ssh.
+# The address is the one the host's listener writes to
+# ~/.config/mosh-tailcat/address.
+#
+# Keep the real file private, mode 600. The address is enough to reach the
+# listener, and the listener's --allow keys are the only guard.
+
+desk  tc<address-from-desk>
+lab   tc<address-from-lab>

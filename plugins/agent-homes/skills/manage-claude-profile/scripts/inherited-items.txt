@@ -1,0 +1,39 @@
+# Session-state items that claude-profile-sync carries when a profile inherits
+# everything, rather than keeping its own session history.
+#
+# This file is layered on top of shared-items.txt. It lists only the extra
+# items. Config still comes from that file, so a personal list at
+#   $XDG_CONFIG_HOME/claude-profile/shared-items.txt
+# keeps working unchanged.
+#
+# Carrying these means both profiles read and write one transcript tree, one
+# prompt history, and one set of session state. That is the point of the
+# inherited scenario. It also means the resume picker in the new profile lists
+# every project the source has ever seen.
+#
+# To use your own list, put a copy at
+#   $XDG_CONFIG_HOME/claude-profile/inherited-items.txt   (default ~/.config/...)
+# or point CLAUDE_PROFILE_INHERITED_ITEMS at any file.
+
+projects
+history.jsonl
+sessions
+session-env
+tasks
+teams
+shell-snapshots
+paste-cache
+file-history
+cache
+
+# Never list these. They are per-account, not per-profile, and sharing one
+# merges two identities into a single set of files:
+#
+#   token.json        the OAuth credential itself
+#   .claude.json      carries oauthAccount, and is rewritten every turn
+#   backups           holds nothing but .claude.json snapshots, so it
+#                     inherits that constraint
+#   _statusline       holds rate-limit counters, which are per account
+#
+# Items whose contents name their own profile are also pointless to share,
+# because the value is a path into the profile that wrote it.

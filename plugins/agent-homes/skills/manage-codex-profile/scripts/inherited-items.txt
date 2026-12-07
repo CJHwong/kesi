@@ -1,0 +1,43 @@
+# Session-state items that codex-profile-sync carries when a profile inherits
+# everything, rather than keeping its own session history.
+#
+# This file is layered on top of shared-items.txt. It lists only the extra
+# items. Config still comes from that file, so a personal list at
+#   $XDG_CONFIG_HOME/codex-profile/shared-items.txt
+# keeps working unchanged.
+#
+# These items are always symlinked, never copied. A copied rollout tree
+# diverges the moment either profile runs.
+#
+# To use your own list, put a copy at
+#   $XDG_CONFIG_HOME/codex-profile/inherited-items.txt   (default ~/.config/...)
+# or point CODEX_PROFILE_INHERITED_ITEMS at any file.
+
+sessions
+session_index.jsonl
+history.jsonl
+shell_snapshots
+state_5.sqlite
+thread_history_1.sqlite
+
+# Never list these. They are per-profile runtime state, not history:
+#
+#   auth.json                          the credential itself
+#   installation_id                    identifies one install
+#   .codex-global-state.json           window state, rewritten by the app
+#   browser-profiles                   cookies and logged-in sessions
+#   logs_*.sqlite                      log database
+#   goals_*.sqlite                     goal database
+#   memories_*.sqlite                  memory database
+#   queue_*.sqlite                     message queue
+#   model.json                         model selection, written by the CLI
+#   models_cache.json                  model catalog cache
+#   thread-writer-locks                live write locks, keyed by profile
+#   tui-thread-reference-capabilities  live TUI state
+#   app-server-*                       live app server state
+#   packages, vendor_imports           regenerated downloads
+#
+# The two shared databases must use one WAL. SQLite resolves a symlinked
+# database to its real path, so both profiles use the source -wal and -shm
+# files. Tested on macOS with SQLite through Python: two connections on
+# different paths saw one real.db-wal and each other's rows.

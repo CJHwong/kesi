@@ -1,0 +1,16 @@
+# Machine-local and private files. They never go in this repo.
+.DS_Store
+**/.zshrc.local
+**/.zsh_secrets
+**/.ssh/
+**/mosh-tailcat/hosts
+*.key
+*.pem
+.zcompdump*
+.env
+**/.env
+__pycache__/
+**/.tmux.local.conf
+**/.gitconfig.local
+**/mosh-tailcat/address
+.ruff_cache/

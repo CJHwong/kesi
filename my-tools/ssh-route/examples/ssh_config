@@ -1,0 +1,38 @@
+# Example of ~/.ssh/config for hosts reached through ssh-route. ssh-route
+# tries the LAN name first, then each route in the order listed.
+
+# macOS only: keep the key in the Keychain. IgnoreUnknown lets Linux ssh
+# read the same file.
+Host *
+    IgnoreUnknown UseKeychain
+    UseKeychain yes
+    AddKeysToAgent yes
+
+# A Mac on the home LAN. Away from home, tailcat carries the connection.
+Host desk
+    HostName desk.local.
+    User me
+    IdentityFile ~/.ssh/id_ed25519
+    ProxyCommand ~/.local/bin/ssh-route %h %p tailcat:desk
+    ServerAliveInterval 30
+
+# A Linux box behind desk: tailcat first, then a jump through desk, then a
+# relay where desk resolves lab's .local name.
+Host lab
+    HostName lab.local.
+    User me
+    ProxyCommand ~/.local/bin/ssh-route %h %p tailcat:lab jump:desk relay:desk
+
+# Port forwards only, with no shell. This connection owns the shared master,
+# so a plain "ssh desk" with the same ControlPath reuses it while it is up.
+Host desk-tunnel
+    HostName desk.local.
+    HostKeyAlias desk
+    User me
+    ProxyCommand ~/.local/bin/ssh-route %h %p tailcat:desk
+    SessionType none
+    RequestTTY no
+    ExitOnForwardFailure yes
+    LocalForward 8080 127.0.0.1:8080
+    ControlMaster yes
+    ControlPath ~/.ssh/control-%C

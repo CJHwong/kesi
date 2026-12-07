@@ -1,0 +1,3 @@
+# One marketplace source per line. Passed to `claude plugin marketplace add`.
+# Change this to your fork if you do not use the upstream kesi.
+CJHwong/kesi

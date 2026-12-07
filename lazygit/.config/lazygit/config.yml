@@ -1,0 +1,12 @@
+gui:
+  mouseEvents: true
+customCommands:
+  - key: <c-p>
+    command: prek run --files $(git diff --cached --name-only)
+    context: files
+    description: Run pre-commit hook on staged files
+    loadingText: Running pre-commit...
+git:
+  diffRenderers:
+    - colorArg: always
+      command: delta --paging=never

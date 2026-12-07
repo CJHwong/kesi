@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Report credential expiry and duplicate credentials for Codex homes.
+
+Usage:
+  codex-profile-check [PROFILE ...] [OPTIONS]
+
+Options:
+  --margin-hours N   Warn when the access token expires within N hours (default 24).
+  --gate             Exit 11 only for an expired or missing credential. Expiring
+                     credentials warn and pass, so a launch function can run.
+  --ask              Prompt before launching a credential that expires within the
+                     margin, default no. Not usable in a non-interactive shell.
+  --quiet            Print warnings and failures only.
+  --json             Print a machine-readable report.
+
+The check is read-only. It never refreshes a token. Launching Codex after the
+check is what can trigger a refresh, and for a copied credential that rotation
+can log out the source. --ask exists to make that an explicit choice.
+
+With no PROFILE arguments, every $HOME/.codex* directory that holds auth.json is
+checked, plus $CODEX_HOME when it is set.
+
+Exit codes:
+  0   all usable
+  10  at least one credential expires within the margin
+  11  at least one credential is expired, missing, or unreadable
+
+The report never prints a token or an email. A credential is identified by a
+short hash of its refresh token, so two homes that share one credential show
+the same id.
+"""
+
+import argparse
+import base64
+import datetime
+import glob
+import hashlib
+import json
+import os
+import sys
+import time
+
+
+def sha_short(text, length=12):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
+
+
+def jwt_claims(token):
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return {}
+
+
+def utc_time(epoch):
+    if not epoch:
+        return "unknown"
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+
+
+def human_delta(seconds):
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    if hours:
+        return f"{hours}h"
+    return f"{minutes}m"
+
+
+def describe(epoch, now):
+    if not epoch:
+        return "unknown"
+    delta = int(epoch - now)
+    if delta < 0:
+        return f"{utc_time(epoch)} (expired {human_delta(-delta)} ago)"
+    return f"{utc_time(epoch)} ({human_delta(delta)} left)"
+
+
+def read_home(home, now):
+    auth_path = os.path.join(home, "auth.json")
+    name = os.path.basename(home)
+    report = {
+        "name": name,
+        "home": home,
+        "status": "missing",
+        "access_exp": None,
+        "last_refresh": None,
+        "credential": None,
+        "owner": None,
+        "detail": "",
+    }
+
+    try:
+        with open(auth_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        report["detail"] = "no readable auth.json"
+        return report
+
+    tokens = data.get("tokens") or {}
+    access_token = tokens.get("access_token") or ""
+    refresh_token = tokens.get("refresh_token") or ""
+    id_token = tokens.get("id_token") or ""
+
+    if not access_token and not refresh_token:
+        report["detail"] = "auth.json holds no token"
+        return report
+
+    report["last_refresh"] = data.get("last_refresh")
+    report["credential"] = sha_short(refresh_token) if refresh_token else sha_short(access_token)
+
+    claims = jwt_claims(id_token) or jwt_claims(access_token)
+    email = claims.get("email", "")
+    account = (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id", "")
+    report["owner"] = sha_short(email + "|" + account) if (email or account) else report["credential"]
+
+    exp = jwt_claims(access_token).get("exp")
+    report["access_exp"] = exp
+    report["detail"] = data.get("auth_mode") or "unknown mode"
+
+    if not exp:
+        report["status"] = "unreadable"
+        report["detail"] = "access token has no exp claim"
+    elif exp < now:
+        report["status"] = "expired"
+    elif exp - now <= MARGIN_SECONDS:
+        report["status"] = "expiring"
+    else:
+        report["status"] = "ok"
+
+    return report
+
+
+def default_homes():
+    homes = []
+    for path in glob.glob(os.path.expanduser("~/.codex*")):
+        if os.path.isdir(path) and os.path.isfile(os.path.join(path, "auth.json")):
+            homes.append(path)
+
+    env_home = os.environ.get("CODEX_HOME")
+    if env_home:
+        env_home = os.path.expanduser(env_home)
+        if os.path.isfile(os.path.join(env_home, "auth.json")) and env_home not in homes:
+            homes.append(env_home)
+
+    return sorted(set(homes))
+
+
+def gate_exit(reports):
+    worst = 0
+    for report in reports:
+        if report["status"] in ("expired", "missing", "unreadable"):
+            worst = max(worst, 11)
+        elif report["status"] == "expiring":
+            worst = max(worst, 10)
+    return worst
+
+
+def main():
+    global MARGIN_SECONDS
+
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("profiles", nargs="*")
+    parser.add_argument("--margin-hours", type=float, default=24.0)
+    parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--ask", action="store_true")
+    parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    MARGIN_SECONDS = args.margin_hours * 3600
+    now = time.time()
+
+    named = [os.path.expanduser(path) for path in args.profiles]
+    report_homes = named or default_homes()
+    report_paths = {os.path.abspath(path) for path in report_homes}
+    scan_homes = sorted(report_paths | {os.path.abspath(path) for path in default_homes()})
+
+    reports = []
+    all_reports = []
+    for home in scan_homes:
+        report = read_home(home, now)
+        all_reports.append(report)
+        if home not in report_paths:
+            continue
+        if not named and report["status"] == "missing":
+            continue
+        reports.append(report)
+
+    # Duplicates are computed over every known home, so an auth-mode copy is
+    # compared against the default homes even when only the copy was named.
+    seen = {}
+    for report in all_reports:
+        if report["credential"]:
+            seen.setdefault(report["credential"], []).append(report["name"])
+
+    duplicates = {
+        credential: names for credential, names in seen.items() if len(names) > 1
+    }
+
+    if args.json:
+        print(json.dumps({"profiles": reports, "duplicates": duplicates}, indent=2))
+    else:
+        for report in reports:
+            line = (
+                f"{report['name']:<16} {report['status']:<10} "
+                f"access {describe(report['access_exp'], now)} "
+                f"credential {report['credential'] or 'none'}"
+            )
+            if report["detail"]:
+                line += f"  ({report['detail']})"
+            if not args.quiet or report["status"] != "ok":
+                print(line)
+
+        for credential, names in sorted(duplicates.items()):
+            print(
+                f"warning: credential {credential} is shared by "
+                f"{', '.join(names)}. One refresh in either home can log out the other."
+            )
+
+    code = gate_exit(reports)
+
+    if args.ask:
+        if code == 11:
+            return 11
+        if code == 10:
+            if not sys.stdin.isatty():
+                print(
+                    "Credential expires soon; not launching from a non-interactive shell.",
+                    file=sys.stderr,
+                )
+                return 11
+            print(
+                "Credential expires soon. Launching can refresh the token and log out a copy."
+            )
+            try:
+                answer = input("Continue? [y/N] ").strip().lower()
+            except EOFError:
+                return 11
+            return 0 if answer in ("y", "yes") else 11
+        return 0
+
+    if args.gate and code == 10:
+        return 0
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

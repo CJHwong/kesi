@@ -1,0 +1,14 @@
+# Ghostty reads this file on macOS and Linux. On macOS, remove the generated
+# ~/Library/Application Support/com.mitchellh.ghostty/config, which loads
+# after this one. `ghostty +show-config --default --docs` lists every option.
+
+# "FuraMono" is the Nerd Fonts 2 name, installed from the font file. Nerd
+# Fonts 3 renamed it: after `brew install --cask font-fira-mono-nerd-font`,
+# set "FiraMono Nerd Font" instead.
+font-family = FuraMono Nerd Font
+cursor-style = bar
+cursor-style-blink = true
+
+# Uncomment for a translucent window.
+# background-opacity = 0.92
+# background-blur-radius = 20

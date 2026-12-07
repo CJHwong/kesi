@@ -1,0 +1,18 @@
+{
+  "name": "devices",
+  "version": "0.1.0",
+  "description": "Device setup: Syncthing folder repair and the Keychron Nape Pro trackball.",
+  "author": {
+    "name": "Hoss"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "devices",
+    "shortDescription": "Device setup.",
+    "longDescription": "Device setup: Syncthing folder repair and the Keychron Nape Pro trackball.",
+    "developerName": "Hoss",
+    "category": "Developer Tools",
+    "capabilities": [],
+    "defaultPrompt": "Help me use the devices skills."
+  }
+}

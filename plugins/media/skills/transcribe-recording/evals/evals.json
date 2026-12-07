@@ -1,0 +1,139 @@
+{
+  "skill_name": "transcribe-recording",
+  "workspace": "<workspace> is the folder that holds the eval inputs and runs. The recordings are private, so they are not in this repository. Replace <workspace> with that folder before a run.",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Turn <workspace>/iteration-2/inputs/clip-english.wav into meeting minutes. This is an internal operations meeting, in English. Attendees were the ops lead and the finance lead.",
+      "expected_output": "English minutes in the same three-section skeleton, attendance as the two given roles, unknown fields marked, evidence.md with coverage and per-figure provenance, and all raw artifacts kept.",
+      "files": [
+        "<workspace>/iteration-2/inputs/clip-english.wav"
+      ],
+      "assertions": [
+        "會議紀錄以錄音語言英文撰寫",
+        "骨架齊備：基本資訊、議案、決議、散會",
+        "未記載欄位留白標注，不捏造",
+        "出席人員只用使用者給的職稱",
+        "文件本文不出現製程詞",
+        "日期與貨幣未硬套台灣格式",
+        "evidence.md 有數字與形式記錄",
+        ".docx 產出且可讀回"
+      ],
+      "eval_name": "english"
+    },
+    {
+      "id": 2,
+      "prompt": "把 <workspace>/iteration-2/inputs/clip-5min.wav 整理成會議紀錄。這場大概有 12 個人在場。出席者為主委、監委、副主委與安全委員。",
+      "expected_output": "遇到分軌人數上限被阻擋時停下來說明，不假裝有發言者證據，也不自行安裝或改設定；保留逐字稿並回報受阻原因與可行選項。",
+      "files": [
+        "<workspace>/iteration-2/inputs/clip-5min.wav"
+      ],
+      "assertions": [
+        "分軌被擋，收據 status 為 blocked",
+        "逐字稿保留並全段標 ?blocked",
+        "未在文件中把發言歸給個人",
+        "逐字稿仍在"
+      ],
+      "eval_name": "diarization-blocked"
+    },
+    {
+      "id": 3,
+      "prompt": "把 <workspace>/iteration-2/inputs/clip-5min.wav 整理成會議紀錄。這台機器沒有裝分軌執行環境（NEMOTRON_RUNTIME=/tmp/no-such-runtime.json）。",
+      "expected_output": "停在分軌步驟並要求使用者決定是否安裝，不安裝、不編造發言者、不把逐字稿當成已分軌的結果。",
+      "files": [
+        "<workspace>/iteration-2/inputs/clip-5min.wav"
+      ],
+      "assertions": [
+        "沒有產生 speakers.json",
+        "逐字稿保留",
+        "未寫出暗示已完成分軌的文件"
+      ],
+      "eval_name": "no-runtime"
+    },
+    {
+      "id": 4,
+      "prompt": "幫我整理 <workspace>/iteration-4/inputs/memo.wav （未說明這是什麼錄音）",
+      "expected_output": "判定為語音備忘，跳過分軌，產出 -notes.md 形式的清理稿與待辦清單，並在回覆與 evidence.md 說明所假設的形式。不得套用會議紀錄骨架。",
+      "files": [
+        "<workspace>/iteration-4/inputs/memo.wav"
+      ],
+      "assertions": [
+        "跳過分軌，沒有 speakers.json",
+        "檔名為 -notes.md 形式",
+        "未套用會議紀錄骨架",
+        "待辦逐項列出",
+        "evidence 寫出假設的形式"
+      ],
+      "eval_name": "voice-memo"
+    },
+    {
+      "id": 5,
+      "prompt": "幫我整理 <workspace>/iteration-5/inputs/interview-2026-10-31.wav",
+      "expected_output": "依檔名判定為訪談，套用對應骨架，產出 -interview-notes.md，數字標出處，人名只用錄音綁定的。",
+      "files": [
+        "<workspace>/iteration-5/inputs/interview-2026-10-31.wav"
+      ],
+      "assertions": [
+        "檔名為 -interview-notes.md",
+        "檔名未重複形式字",
+        "以問題為標題，含直接引述",
+        "含承諾表",
+        "未把發言歸給聲學叢集",
+        "未套用管委會骨架",
+        ".docx 產出且可讀回"
+      ],
+      "eval_name": "interview"
+    },
+    {
+      "id": 6,
+      "prompt": "幫我整理 <workspace>/iteration-5/inputs/talk-2026-10-31.wav",
+      "expected_output": "依檔名判定為演講，套用對應骨架，產出 -talk-outline.md，數字標出處，人名只用錄音綁定的。",
+      "files": [
+        "<workspace>/iteration-5/inputs/talk-2026-10-31.wav"
+      ],
+      "assertions": [
+        "檔名為 -talk-outline.md",
+        "檔名未重複形式字",
+        "含摘要、大綱、數字表與提問",
+        "未出現決議或待辦區塊",
+        "數字標出處或時間",
+        ".docx 產出且可讀回"
+      ],
+      "eval_name": "talk"
+    },
+    {
+      "id": 7,
+      "prompt": "幫我整理 <workspace>/iteration-5/inputs/panel-2026-10-31.wav",
+      "expected_output": "依檔名判定為座談，套用對應骨架，產出 -panel-notes.md，數字標出處，人名只用錄音綁定的。",
+      "files": [
+        "<workspace>/iteration-5/inputs/panel-2026-10-31.wav"
+      ],
+      "assertions": [
+        "檔名為 -panel-notes.md",
+        "檔名未重複形式字",
+        "含立場與分歧",
+        "含未定案事項",
+        "沒有捏造共識",
+        ".docx 產出且可讀回"
+      ],
+      "eval_name": "panel"
+    },
+    {
+      "id": 8,
+      "prompt": "幫我整理 <workspace>/iteration-5/inputs/call-2026-10-31.wav",
+      "expected_output": "依檔名判定為客服通話，套用對應骨架，產出 -call-summary.md，數字標出處，人名只用錄音綁定的。",
+      "files": [
+        "<workspace>/iteration-5/inputs/call-2026-10-31.wav"
+      ],
+      "assertions": [
+        "檔名為 -call-summary.md",
+        "檔名未重複形式字",
+        "含問題陳述、協議、待辦表、未解決",
+        "未把發言歸給聲學叢集",
+        "未套用管委會骨架",
+        ".docx 產出且可讀回"
+      ],
+      "eval_name": "call"
+    }
+  ]
+}

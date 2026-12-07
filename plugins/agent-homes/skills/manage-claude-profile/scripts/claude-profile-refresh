@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Renew the OAuth token that a Claude Code profile folder carries.
+
+The profile's token.json is the credential of record. This script refreshes it
+against Anthropic's OAuth token endpoint, then puts the new value wherever
+Claude Code reads that profile's credential from. A profile whose credential
+sits in the macOS Keychain gets that entry updated. Any other profile gets the
+new access token written into its settings.json.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+
+# Read out of the shipped Claude Code binary, then verified against the live
+# endpoint: a bad token returns invalid_grant rather than "client not found".
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+DEFAULT_SCOPES = "user:inference user:profile"
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_NEEDS_REFRESH = 10
+EXIT_UNUSABLE = 11
+EXIT_REFRESH_FAILED = 12
+
+
+def fail(message, code=EXIT_UNUSABLE):
+    print("error: %s" % message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def read_credential(token_path):
+    if not os.path.exists(token_path):
+        fail("no token.json in this profile: %s" % token_path)
+    try:
+        with open(token_path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError) as error:
+        fail("cannot read %s: %s" % (token_path, error))
+
+
+def oauth_section(credential):
+    return credential.get("claudeAiOauth") or credential
+
+
+def hours_left(oauth):
+    expires_at = oauth.get("expiresAt")
+    if not expires_at:
+        return None
+    return (expires_at - time.time() * 1000) / 3600000.0
+
+
+def describe(oauth):
+    remaining = hours_left(oauth)
+    if remaining is None:
+        return "a token with an unknown expiry"
+    if remaining <= 0:
+        return "an EXPIRED token"
+    return "a token with %.1fh left" % remaining
+
+
+def describe_ceiling(oauth):
+    """The hard wall on this credential.
+
+    The refresh-token expiry is fixed when the account logs in. Refreshing
+    mints new access tokens but does not push that date out, so it is the real
+    ceiling on how long a carried profile can keep working.
+    """
+    expires_at = oauth.get("refreshTokenExpiresAt")
+    if not expires_at:
+        return "unknown, this credential carries no refresh-token expiry"
+
+    remaining = (expires_at - time.time() * 1000) / 3600000.0
+    stamp = time.strftime("%a %d %b %H:%M", time.localtime(expires_at / 1000))
+    if remaining <= 0:
+        return "already past, on %s" % stamp
+    return "%s, %.0fh away (%.1f days)" % (stamp, remaining, remaining / 24)
+
+
+def find_keychain_entry(refresh_token):
+    """Locate the Keychain entry holding this same credential, if any.
+
+    A live refresh rotates the refresh token, which was verified against the
+    real endpoint. Any other copy of that credential dies at that moment, so
+    Claude Code would fail its next refresh and force a login. Knowing the
+    entry lets the refresh be repaired instead of merely refused.
+
+    Returns (service, account) or None.
+    """
+    try:
+        dump = subprocess.run(
+            ["security", "dump-keychain"],
+            capture_output=True, text=True, timeout=20,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    services = sorted({
+        line.split('="', 1)[1].rstrip('"')
+        for line in dump.splitlines()
+        if '"svce"<blob>="Claude Code-credentials' in line
+    })
+
+    for service in services:
+        try:
+            stored = subprocess.run(
+                ["security", "find-generic-password", "-s", service, "-w"],
+                capture_output=True, text=True, timeout=20,
+            ).stdout.strip()
+            if not stored:
+                continue
+            if oauth_section(json.loads(stored)).get("refreshToken") != refresh_token:
+                continue
+            metadata = subprocess.run(
+                ["security", "find-generic-password", "-s", service],
+                capture_output=True, text=True, timeout=20,
+            ).stdout
+            account = ""
+            for line in metadata.splitlines():
+                if '"acct"<blob>="' in line:
+                    account = line.split('="', 1)[1].rstrip('"')
+                    break
+            return (service, account)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return None
+
+
+def write_keychain_entry(service, account, credential):
+    """Put the rotated credential back so the Keychain copy stays usable."""
+    payload = json.dumps(credential, separators=(",", ":"))
+    result = subprocess.run(
+        ["security", "add-generic-password", "-U",
+         "-s", service, "-a", account, "-w", payload],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return False, (result.stderr or result.stdout).strip()
+
+    check = subprocess.run(
+        ["security", "find-generic-password", "-s", service, "-w"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    try:
+        stored = oauth_section(json.loads(check)).get("refreshToken")
+    except ValueError:
+        return False, "the Keychain entry could not be read back"
+
+    expected = oauth_section(credential).get("refreshToken")
+    if stored != expected:
+        return False, "the Keychain entry did not take the new value"
+    return True, ""
+
+
+def expected_keychain_service(profile_dir):
+    """The Keychain entry Claude Code itself would use for this config dir."""
+    normalized = unicodedata.normalize("NFC", profile_dir)
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
+    return "Claude Code-credentials-%s" % digest
+
+
+def request_refresh(refresh_token, scopes):
+    payload = json.dumps({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CLIENT_ID,
+        "scope": scopes,
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        TOKEN_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-profile-refresh/1",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        body = error.read().decode("utf-8", "replace").strip()
+        fail("the token endpoint returned HTTP %d: %s" % (error.code, body),
+             EXIT_REFRESH_FAILED)
+    except urllib.error.URLError as error:
+        fail("cannot reach the token endpoint: %s" % error.reason,
+             EXIT_REFRESH_FAILED)
+
+
+def merge_response(oauth, response):
+    """Build the new credential.
+
+    The CLI treats a missing refresh_token in the response as "keep the old
+    one", so this does the same.
+    """
+    access_token = response.get("access_token")
+    if not access_token:
+        fail("the refresh response carried no access_token", EXIT_REFRESH_FAILED)
+
+    merged = dict(oauth)
+    merged["accessToken"] = access_token
+    merged["refreshToken"] = response.get("refresh_token") or oauth.get("refreshToken")
+
+    expires_in = response.get("expires_in")
+    if expires_in:
+        merged["expiresAt"] = int(time.time() * 1000 + expires_in * 1000)
+
+    scope = response.get("scope")
+    if scope:
+        merged["scopes"] = scope.split()
+
+    return merged
+
+
+def secure_profile_dir(profile_dir):
+    """Tighten the profile directory and any credential files already in it.
+
+    Writing token.json at 600 inside a 755 directory still leaves the file
+    readable by every account on the machine.
+    """
+    changed = []
+    if (os.stat(profile_dir).st_mode & 0o777) != 0o700:
+        os.chmod(profile_dir, 0o700)
+        changed.append(profile_dir)
+
+    for name in ("token.json", "settings.json"):
+        path = os.path.join(profile_dir, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        if (os.stat(path).st_mode & 0o777) != 0o600:
+            os.chmod(path, 0o600)
+            changed.append(name)
+
+    for item in changed:
+        print("tightened permissions on %s" % item)
+
+
+def write_private_json(path, value):
+    temporary_path = path + ".tmp"
+    with open(temporary_path, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2)
+        handle.write("\n")
+    os.chmod(temporary_path, 0o600)
+    os.replace(temporary_path, path)
+
+
+def apply_token_to_settings(profile_dir, access_token):
+    settings_path = os.path.join(profile_dir, "settings.json")
+    if os.path.islink(settings_path):
+        fail("settings.json is a symlink, so the token cannot be written locally")
+
+    settings = {}
+    if os.path.exists(settings_path):
+        try:
+            with open(settings_path, encoding="utf-8") as handle:
+                settings = json.load(handle)
+        except (OSError, ValueError) as error:
+            fail("cannot read settings.json: %s" % error)
+
+    settings.pop("apiKeyHelper", None)
+    environment = dict(settings.get("env") or {})
+    environment["ANTHROPIC_AUTH_TOKEN"] = access_token
+    settings["env"] = environment
+    write_private_json(settings_path, settings)
+
+
+def keychain_account():
+    """Claude Code keys its entry on $USER, falling back the same way it does."""
+    name = os.environ.get("USER") or ""
+    if not name:
+        try:
+            import getpass
+            name = getpass.getuser()
+        except Exception:
+            name = "claude-code-user"
+    return name
+
+
+def install_into_keychain(profile_dir, credential, assume_yes):
+    """Hand the profile's credential to Claude Code itself.
+
+    Claude Code reads the plan, the rate-limit tier and the scopes from the
+    credential in its own store, not from token.json, which is why a carried
+    profile shows "API Usage Billing" instead of the real plan. Installing the
+    credential under the service name it derives for this config directory
+    makes the profile behave like a real login: correct plan, and the CLI
+    refreshes it on its own.
+
+    That last part is the cost. Once Claude Code owns it, it will refresh and
+    rotate on its own schedule, and any copy the original owner still holds
+    stops working with no warning.
+    """
+    service = expected_keychain_service(profile_dir)
+    account = keychain_account()
+    oauth = oauth_section(credential)
+
+    print("profile : %s" % profile_dir)
+    print("service : %s" % service)
+    print("account : %s" % account)
+    print("plan    : %s (%s)" % (oauth.get("subscriptionType") or "unknown",
+                                 oauth.get("rateLimitTier") or "no tier"))
+    print("token   : %s" % describe(oauth))
+    print()
+    print("After this, Claude Code owns this credential and refreshes it itself.")
+    print("The first automatic refresh rotates the token, and any copy the owner")
+    print("still holds elsewhere stops working. Do not do this to a credential")
+    print("someone is still using on their own machine.")
+
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            fail("refusing to install without a terminal to confirm at; "
+                 "pass --force-install if you mean it", EXIT_USAGE)
+        print()
+        answer = input("Install this credential into your Keychain? [y/N] ").strip().lower()
+        if answer not in ("y", "yes"):
+            fail("cancelled", EXIT_OK)
+
+    ok, problem = write_keychain_entry(service, account, credential)
+    if not ok:
+        fail("could not write the Keychain entry: %s" % problem, EXIT_REFRESH_FAILED)
+
+    print()
+    print("installed. Claude Code now reads this profile's credential from %s" % service)
+    print("Remove it again with:")
+    print('  security delete-generic-password -s "%s" -a "%s"' % (service, account))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Renew the OAuth token a Claude Code profile folder carries.")
+    parser.add_argument("profile_dir", help="the profile folder holding token.json")
+    parser.add_argument("--check", action="store_true",
+                        help="report the token state and make no network call")
+    parser.add_argument("--force", action="store_true",
+                        help="refresh even when the token is still fresh")
+    parser.add_argument("--margin-hours", type=float, default=1.0,
+                        help="refresh when less than this many hours remain")
+    parser.add_argument("--allow-keychain-overlap", action="store_true",
+                        help="refresh even when the Keychain holds the same token")
+    parser.add_argument("--install-keychain", action="store_true",
+                        help="hand this profile's credential to Claude Code so it "
+                             "shows the real plan and self-refreshes; the owner's "
+                             "other copies stop working once it rotates")
+    parser.add_argument("--force-install", action="store_true",
+                        help="skip the confirmation for --install-keychain")
+    arguments = parser.parse_args()
+
+    profile_dir = os.path.abspath(os.path.expanduser(arguments.profile_dir))
+    if not os.path.isdir(profile_dir):
+        fail("no such profile folder: %s" % profile_dir, EXIT_USAGE)
+
+    token_path = os.path.join(profile_dir, "token.json")
+    credential = read_credential(token_path)
+    oauth = oauth_section(credential)
+
+    refresh_token = oauth.get("refreshToken")
+    remaining = hours_left(oauth)
+
+    if arguments.install_keychain:
+        if not refresh_token:
+            print("note: this credential has no refreshToken, so Claude Code "
+                  "cannot renew it after the access token expires.",
+                  file=sys.stderr)
+        install_into_keychain(profile_dir, credential, arguments.force_install)
+        raise SystemExit(EXIT_OK)
+
+    if arguments.check:
+        print("profile : %s" % profile_dir)
+        print("token   : %s" % describe(oauth))
+        print("refresh : %s" % ("present" if refresh_token else "MISSING"))
+        print("ceiling : %s" % describe_ceiling(oauth))
+        print("keychain: Claude Code would use %s for this folder"
+              % expected_keychain_service(profile_dir))
+        if refresh_token and not find_keychain_entry(refresh_token):
+            print("owner   : this credential is not in your Keychain, so it "
+                  "belongs to someone else.")
+            print("          Refreshing it here can log them out. See "
+                  "'carried profiles' in SKILL.md.")
+        if not refresh_token:
+            raise SystemExit(EXIT_UNUSABLE)
+        if remaining is None or remaining <= arguments.margin_hours:
+            raise SystemExit(EXIT_NEEDS_REFRESH)
+        raise SystemExit(EXIT_OK)
+
+    if not refresh_token:
+        fail("this token.json has no refreshToken, so it cannot be renewed")
+
+    fresh_enough = remaining is not None and remaining > arguments.margin_hours
+    if fresh_enough and not arguments.force:
+        print("kept %s" % describe(oauth))
+        raise SystemExit(EXIT_OK)
+
+    keychain_entry = find_keychain_entry(refresh_token)
+    if keychain_entry and not arguments.allow_keychain_overlap:
+        fail(
+            "this credential also lives in your Keychain, as %s.\n"
+            "A refresh rotates the token, which would strand that copy and force\n"
+            "a login. Let Claude Code refresh it instead, or pass\n"
+            "--allow-keychain-overlap and I will write the new credential back."
+            % keychain_entry[0])
+
+    # A profile whose credential is absent from the local Keychain was almost
+    # certainly handed over by someone else, and their copy is on their machine
+    # where no guard here can see it. Rotation kills that copy, so the person
+    # who pays the price is not the one running this command.
+    if not keychain_entry:
+        print("WARNING: this credential is not in your Keychain, so it very "
+              "likely belongs\n"
+              "         to someone else and a copy sits on their machine. A "
+              "refresh rotates\n"
+              "         the token and can log them out within hours. Their "
+              "ceiling is:\n"
+              "         %s" % describe_ceiling(oauth), file=sys.stderr)
+
+    scopes = " ".join(oauth.get("scopes") or []) or DEFAULT_SCOPES
+    response = request_refresh(refresh_token, scopes)
+    merged = merge_response(oauth, response)
+
+    rotated = merged.get("refreshToken") != refresh_token
+
+    secure_profile_dir(profile_dir)
+
+    backup_path = token_path + ".previous"
+    write_private_json(backup_path, credential)
+
+    if "claudeAiOauth" in credential:
+        credential["claudeAiOauth"] = merged
+    else:
+        credential = merged
+    write_private_json(token_path, credential)
+
+    # Claude Code reads its own Keychain entry for a profile, but an
+    # ANTHROPIC_AUTH_TOKEN in that profile's settings.json overrides it and is
+    # never renewed. Writing one into a Keychain-wired profile would undo what
+    # --install-keychain set up: the banner drops to API Usage Billing and the
+    # profile stops renewing itself. So each profile gets one wiring, not both.
+    profile_service = expected_keychain_service(profile_dir)
+    wired_to_keychain = bool(keychain_entry) and keychain_entry[0] == profile_service
+    if not wired_to_keychain:
+        apply_token_to_settings(profile_dir, merged["accessToken"])
+
+    print("refreshed: now %s" % describe(merged))
+    print("wiring: %s" % ("keychain %s" % profile_service if wired_to_keychain
+                          else "settings.json (nothing renews it)"))
+    print("refresh token rotated: %s" % ("yes" if rotated else "no"))
+    print("previous credential kept at %s" % backup_path)
+
+    # The entry holds the whole credential, so the access token in it goes stale
+    # on every refresh, not only on the ones that rotate. A rotation also
+    # invalidates every other copy, so the entry has to follow or that account
+    # gets logged out the next time Claude Code refreshes.
+    if keychain_entry:
+        service, account = keychain_entry
+        if not account:
+            print("WARNING: %s holds the old token and I could not read its "
+                  "account name, so it still needs a manual update." % service,
+                  file=sys.stderr)
+        else:
+            ok, problem = write_keychain_entry(service, account, credential)
+            if ok:
+                print("keychain %s updated to match" % service)
+            else:
+                print("WARNING: could not update %s (%s).\n"
+                      "That account will need a login unless you restore\n"
+                      "%s into the Keychain."
+                      % (service, problem, backup_path), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

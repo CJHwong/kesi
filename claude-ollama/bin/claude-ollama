@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Launch Claude Code with the isolated claude-ollama profile.
+set -euo pipefail
+
+model="${OLLAMA_MODEL:-deepseek-v4.1-flash:cloud}"
+config_dir="${CLAUDE_OLLAMA_CONFIG_DIR:-$HOME/.claude-ollama}"
+effort="${CLAUDE_OLLAMA_EFFORT:-high}"
+# A folder of plugins that load live, with no install. Skipped when absent.
+plugin_dir="${CLAUDE_PLUGIN_DIR:-$HOME/.agents/plugins}"
+launch_args=()
+claude_args=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model|-m)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [ "${2#--}" != "$2" ]; then
+        echo "claude-ollama: $1 requires a model." >&2
+        exit 1
+      fi
+      model="$2"
+      shift 2
+      ;;
+    --model=*) model="${1#--model=}"; shift ;;
+    --config|--restore|--yes|-y) launch_args+=("$1"); shift ;;
+    --) shift; claude_args+=("$@"); break ;;
+    *) claude_args+=("$1"); shift ;;
+  esac
+done
+
+if ! command -v ollama >/dev/null 2>&1; then
+  echo "claude-ollama: ollama is not installed." >&2
+  exit 1
+fi
+
+# `ollama show` also finds cloud models that `ollama list` leaves out.
+if ! ollama show "$model" >/dev/null 2>&1; then
+  echo "claude-ollama: unknown model: $model" >&2
+  echo "Installed models:" >&2
+  ollama list >&2
+  exit 1
+fi
+
+if [ -d "$plugin_dir" ]; then
+  claude_args=(--plugin-dir "$plugin_dir" ${claude_args[@]+"${claude_args[@]}"})
+fi
+
+CLAUDE_CONFIG_DIR="$config_dir" \
+  ollama launch claude --model "$model" \
+  ${launch_args[@]+"${launch_args[@]}"} \
+  -- --effort "$effort" ${claude_args[@]+"${claude_args[@]}"}

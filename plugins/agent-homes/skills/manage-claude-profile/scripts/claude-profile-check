@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Report credential expiry and duplicate credentials for Claude Code profiles.
+
+Usage:
+  claude-profile-check [PROFILE ...] [OPTIONS]
+
+Options:
+  --margin-hours N   Warn when the access token expires within N hours (default 1).
+  --gate             Exit 11 only for an unusable credential. Expiring
+                     credentials warn and pass, so a launch function can run.
+  --quiet            Print warnings and failures only.
+  --json             Print a machine-readable report.
+
+With no PROFILE arguments, ~/.claude and every ~/.claude-* directory are
+checked. A profile with no credential is skipped unless it was named.
+
+The credential source decides who renews it:
+
+  token.json or settings env token   nothing renews it
+  Keychain entry                     Claude Code renews it on use
+
+Exit codes:
+  0   all usable
+  10  at least one credential expires within the margin
+  11  at least one credential is expired, missing, or unreadable
+
+The report never prints a token or an email. A credential is identified by a
+short hash of its refresh token, so two profiles that share one credential show
+the same id.
+"""
+
+import argparse
+import datetime
+import glob
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import unicodedata
+
+
+def sha_short(text, length=12):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
+
+
+def keychain_service(home):
+    if os.path.realpath(home) == os.path.realpath(os.path.expanduser("~/.claude")):
+        return "Claude Code-credentials"
+    digest = hashlib.sha256(
+        unicodedata.normalize("NFC", os.path.realpath(home)).encode("utf-8")
+    ).hexdigest()[:8]
+    return "Claude Code-credentials-" + digest
+
+
+def read_keychain(service):
+    result = subprocess.run(
+        ["security", "find-generic-password", "-s", service, "-w"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout)
+    except Exception:
+        return None
+
+
+def read_settings_token(home):
+    settings_path = os.path.join(home, "settings.json")
+    try:
+        with open(settings_path, encoding="utf-8") as handle:
+            settings = json.load(handle)
+    except Exception:
+        return None
+    return (settings.get("env") or {}).get("ANTHROPIC_AUTH_TOKEN")
+
+
+def utc_time(epoch_ms):
+    if not epoch_ms:
+        return "unknown"
+    return datetime.datetime.fromtimestamp(
+        epoch_ms / 1000, datetime.timezone.utc
+    ).strftime("%Y-%m-%d %H:%MZ")
+
+
+def human_delta(seconds):
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    if hours:
+        return f"{hours}h"
+    return f"{minutes}m"
+
+
+def describe(epoch_ms, now_ms):
+    if not epoch_ms:
+        return "unknown"
+    delta = int((epoch_ms - now_ms) // 1000)
+    if delta < 0:
+        return f"{utc_time(epoch_ms)} (expired {human_delta(-delta)} ago)"
+    return f"{utc_time(epoch_ms)} ({human_delta(delta)} left)"
+
+
+def read_profile(home, now_ms):
+    name = os.path.basename(home)
+    report = {
+        "name": name,
+        "home": home,
+        "status": "missing",
+        "source": None,
+        "renews": False,
+        "access_exp": None,
+        "refresh_exp": None,
+        "credential": None,
+        "detail": "",
+    }
+
+    oauth = None
+    token_path = os.path.join(home, "token.json")
+    if os.path.isfile(token_path):
+        try:
+            with open(token_path, encoding="utf-8") as handle:
+                credential = json.load(handle)
+        except Exception:
+            report["detail"] = "token.json is unreadable"
+            return report
+        oauth = credential.get("claudeAiOauth") or credential
+        report["source"] = "token.json"
+    else:
+        settings_token = read_settings_token(home)
+        if settings_token:
+            report["source"] = "settings env"
+            report["credential"] = sha_short(settings_token)
+            report["detail"] = "expiry unknown for an env token"
+            report["status"] = "unknown"
+            return report
+
+        service = keychain_service(home)
+        credential = read_keychain(service)
+        if credential is None:
+            report["detail"] = f"no token.json and no Keychain entry ({service})"
+            return report
+        oauth = credential.get("claudeAiOauth") or credential
+        report["source"] = "keychain"
+        report["renews"] = True
+
+    access_exp = oauth.get("expiresAt")
+    refresh_exp = oauth.get("refreshTokenExpiresAt")
+    refresh_token = oauth.get("refreshToken") or oauth.get("accessToken") or ""
+
+    report["access_exp"] = access_exp
+    report["refresh_exp"] = refresh_exp
+    report["credential"] = sha_short(refresh_token) if refresh_token else None
+
+    if not access_exp:
+        report["status"] = "unknown"
+        report["detail"] = "no expiresAt field"
+        return report
+
+    if refresh_exp and refresh_exp < now_ms:
+        report["status"] = "hard-expired"
+        report["detail"] = "the refresh token passed its hard expiry"
+        return report
+
+    if access_exp < now_ms:
+        report["status"] = "renews" if report["renews"] else "expired"
+        return report
+
+    if access_exp - now_ms <= MARGIN_SECONDS * 1000:
+        report["status"] = "expiring"
+        return report
+
+    report["status"] = "ok"
+    return report
+
+
+def default_homes():
+    root = os.path.expanduser("~")
+    homes = []
+    default = os.path.join(root, ".claude")
+    if os.path.isdir(default):
+        homes.append(default)
+    for path in glob.glob(os.path.join(root, ".claude-*")):
+        if os.path.isdir(path) and not os.path.islink(path):
+            homes.append(path)
+    return sorted(set(homes))
+
+
+def gate_exit(reports):
+    worst = 0
+    for report in reports:
+        if report["status"] in ("expired", "hard-expired", "missing", "unreadable"):
+            worst = max(worst, 11)
+        elif report["status"] == "expiring":
+            worst = max(worst, 10)
+    return worst
+
+
+def main():
+    global MARGIN_SECONDS
+
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("profiles", nargs="*")
+    parser.add_argument("--margin-hours", type=float, default=1.0)
+    parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+
+    MARGIN_SECONDS = args.margin_hours * 3600
+    now_ms = time.time() * 1000
+
+    named = [os.path.expanduser(path) for path in args.profiles]
+    report_homes = named or default_homes()
+    report_paths = {os.path.abspath(path) for path in report_homes}
+    scan_homes = sorted(report_paths | {os.path.abspath(path) for path in default_homes()})
+
+    reports = []
+    all_reports = []
+    for home in scan_homes:
+        report = read_profile(home, now_ms)
+        all_reports.append(report)
+        if home not in report_paths:
+            continue
+        if not named and report["status"] == "missing":
+            continue
+        reports.append(report)
+
+    # Duplicates are computed over every known profile, so an auth-mode copy is
+    # compared against the defaults even when only the copy was named.
+    seen = {}
+    for report in all_reports:
+        if report["credential"]:
+            seen.setdefault(report["credential"], []).append(report["name"])
+
+    duplicates = {
+        credential: names for credential, names in seen.items() if len(names) > 1
+    }
+
+    if args.json:
+        print(json.dumps({"profiles": reports, "duplicates": duplicates}, indent=2))
+    else:
+        for report in reports:
+            line = (
+                f"{report['name']:<18} {report['status']:<12} "
+                f"access {describe(report['access_exp'], now_ms)} "
+                f"refresh-exp {describe(report['refresh_exp'], now_ms)} "
+                f"source {report['source'] or 'none'} "
+                f"credential {report['credential'] or 'none'}"
+            )
+            if report["detail"]:
+                line += f"  ({report['detail']})"
+            if not args.quiet or report["status"] not in ("ok", "renews"):
+                print(line)
+
+        for credential, names in sorted(duplicates.items()):
+            print(
+                f"warning: credential {credential} is shared by "
+                f"{', '.join(names)}. A refresh in one profile can log out the other."
+            )
+
+    code = gate_exit(reports)
+    if args.gate and code == 10:
+        return 0
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

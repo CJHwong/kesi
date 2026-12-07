@@ -1,0 +1,15 @@
+{
+  "name": "agent-homes",
+  "description": "Claude Code and Codex homes: isolated profiles, session sync, and project cleanup.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "profile",
+    "codex",
+    "claude",
+    "sessions"
+  ]
+}

@@ -1,0 +1,9 @@
+.DS_Store
+*.backup-*
+settings.local.json
+.claude.json
+projects/
+sessions/
+history.jsonl
+plans/
+cache/

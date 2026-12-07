@@ -1,0 +1,15 @@
+{
+  "name": "hardware",
+  "description": "Make ML inference fast and lean on specific hardware. Today: NVIDIA GB10 (DGX Spark).",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "gb10",
+    "dgx-spark",
+    "cuda",
+    "inference"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "agents",
+  "description": "Agent teams for multi-angle research and ticket implementation, and technical claim review.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "agents",
+    "team",
+    "research",
+    "implement",
+    "review"
+  ]
+}

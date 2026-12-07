@@ -1,0 +1,57 @@
+[user]
+	email = 906057+CJHwong@users.noreply.github.com
+	name = Hoss
+
+[filter "lfs"]
+	required = true
+	clean = git-lfs clean -- %f
+	smudge = git-lfs smudge -- %f
+	process = git-lfs filter-process
+
+# Most of these follow https://blog.gitbutler.com/how-git-core-devs-configure-git/
+[column]
+	ui = auto
+[branch]
+	sort = -committerdate
+[tag]
+	sort = version:refname
+[init]
+	defaultBranch = main
+[diff]
+	algorithm = histogram
+	colorMoved = plain
+	mnemonicPrefix = true
+	renames = true
+[push]
+	default = simple
+	autoSetupRemote = true
+	followTags = true
+[fetch]
+	prune = true
+	pruneTags = true
+[help]
+	autocorrect = prompt
+[commit]
+	verbose = true
+[rerere]
+	enabled = true
+	autoupdate = true
+[rebase]
+	autoSquash = true
+	autoStash = true
+	updateRefs = true
+[merge]
+	conflictstyle = zdiff3
+
+[core]
+	# delta when it is installed, so a machine without it still shows diffs.
+	pager = "if command -v delta >/dev/null; then delta; else less -R; fi"
+[interactive]
+	diffFilter = "if command -v delta >/dev/null; then delta --color-only; else cat; fi"
+[delta]
+	navigate = true    # n and N move between diff sections
+	dark = true
+
+# Per-machine settings. Optional; it loads last, so it overrides the above.
+[include]
+	path = ~/.gitconfig.local

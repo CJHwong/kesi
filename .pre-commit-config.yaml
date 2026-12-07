@@ -1,0 +1,10 @@
+# The commit gate. Run it by hand with: prek run --all-files
+# It refuses private data: this repo is public.
+repos:
+  - repo: local
+    hooks:
+      - id: check-private
+        name: no private paths, keys, addresses or names
+        entry: scripts/check_private.py
+        language: system
+        types: [text]

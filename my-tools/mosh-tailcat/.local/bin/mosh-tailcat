@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""Run a mosh session over a tailcat stream.
+
+mosh logs in over SSH, then sends UDP straight to the host. tailcat and
+dumbpipe carry byte streams only, so a host reached through them gets no
+mosh. This script carries each mosh UDP packet as a length-prefixed frame
+on a tailcat stream, and redials the stream when it drops. All sessions to
+one host share one "tailcat forward" process, started on first use and left
+running; its pid and ports are in ~/.cache/mosh-tailcat/<host>.port. The ssh login
+that starts mosh-server also goes through it, so only tailcat is used.
+
+Usage:
+  mosh-tailcat <ssh-alias>   start mosh-server over ssh, relay through tailcat
+  mosh-tailcat <ssh-alias> -- <command...>
+                        the same, running the command instead of a shell
+  mosh-tailcat proxy <alias> ssh ProxyCommand to the host's sshd through tailcat
+  mosh-tailcat server        relay one connection; run by "tailcat serve exec"
+  mosh-tailcat colours -- <command...>
+                        run the command, sending it the colours in
+                        $MOSH_TAILCAT_COLOURS; for a shell function on the host
+
+"mosh-tailcat <ssh-alias>" exits 69 when it cannot set up the session.
+
+mosh-server answers terminal queries itself and drops the colour queries, so
+a remote tmux never learns the terminal's colours and cannot dim a pane.
+This script asks the local terminal for them before the session starts and
+passes the answers to the host in $MOSH_TAILCAT_COLOURS. When the command is
+tmux, it also sends them as input while tmux starts; tmux accepts them at any
+time. A shell would print the same bytes as typed text, so a tmux started
+from the shell gets them from a shell function that runs
+"mosh-tailcat colours -- tmux ...".
+
+The tailcat address of each host lives in ~/.config/mosh-tailcat/hosts, one
+"<ssh-alias> <tailcat-address>" per line. Keep that file private: the
+address is what a client needs to reach the server.
+"""
+import fcntl
+import os
+import pty
+import re
+import select
+import signal
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+
+HOSTS_FILE = os.path.expanduser("~/.config/mosh-tailcat/hosts")
+CACHE_DIR = os.path.expanduser("~/.cache/mosh-tailcat")
+CLIENT_LOG = os.path.join(CACHE_DIR, "client.log")
+# mosh-server's own default range. The server relay refuses other ports, so
+# a tailcat client cannot use it to reach arbitrary local UDP services.
+MOSH_PORTS = (60001, 60999)
+# A failing dial must not spawn a new tailcat for every mosh packet.
+REDIAL_INTERVAL = 1.0
+FORWARDER_START_TIMEOUT = 15
+# A warm forwarder returns the sshd banner in about 0.3s.
+FORWARDER_PROBE_TIMEOUT = 5
+# mosh-client sends at least one heartbeat every few seconds. A relay that
+# hears nothing for this long is on a dead stream whose close never arrived.
+RELAY_IDLE_TIMEOUT = 60
+STATS_INTERVAL = 5
+# launchd and Ghostty start commands with PATH=/usr/bin:/bin:/usr/sbin:/sbin,
+# which holds neither tailcat nor mosh-client. These come after the caller's PATH.
+TOOL_DIRS = ("~/.local/bin", "~/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin")
+# sysexits.h EX_UNAVAILABLE: the session could not be set up.
+EX_UNAVAILABLE = 69
+MAX_DATAGRAM = 65535
+FORWARDED_ENV = ("COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+FRAME_HEADER = struct.Struct(">H")
+COLOUR_QUERY = b"\033]10;?\033\\\033]11;?\033\\"
+COLOUR_QUERY_TIMEOUT = 1.0
+COLOUR_REPLY = re.compile(rb"\033\]1[01];[^\033\a]*(?:\033\\|\a)")
+# The answer goes in as input before tmux may be reading. Repeat it until
+# tmux has surely started; tmux takes each copy as an answer, not as keys.
+COLOUR_REPEAT_INTERVAL = 0.5
+COLOUR_REPEAT_FOR = 12
+
+# None writes to stderr (server mode). Client mode writes to a file, because
+# mosh-client owns the terminal.
+log_path = None
+
+
+def log(message):
+    line = "%s mosh-tailcat[%d]: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), message)
+    if log_path is None:
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        return
+    with open(log_path, "a") as log_file:
+        log_file.write(line)
+
+
+def read_exact(stream, size):
+    """Return exactly size bytes, or None if the stream ends first."""
+    chunks = []
+    while size:
+        chunk = stream.read(size)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_frame(stream):
+    header = read_exact(stream, FRAME_HEADER.size)
+    if header is None:
+        return None
+    return read_exact(stream, FRAME_HEADER.unpack(header)[0])
+
+
+def write_frame(stream, payload):
+    stream.write(FRAME_HEADER.pack(len(payload)) + payload)
+    stream.flush()
+
+
+# --- server side: one process per tailcat connection -----------------------
+
+def read_port_header(stream):
+    frame = read_frame(stream)
+    if frame is None or len(frame) != FRAME_HEADER.size:
+        raise SystemExit("mosh-tailcat server: the stream has no port header")
+    port = FRAME_HEADER.unpack(frame)[0]
+    if not MOSH_PORTS[0] <= port <= MOSH_PORTS[1]:
+        raise SystemExit("mosh-tailcat server: port %d is outside mosh's range %d-%d" % ((port,) + MOSH_PORTS))
+    return port
+
+
+def udp_to_stream(udp, stream, port):
+    while True:
+        try:
+            write_frame(stream, udp.recv(MAX_DATAGRAM))
+        except OSError as error:
+            # ConnectionRefused: mosh-server exited. BrokenPipe: the stream closed.
+            log("port %d: relay ends (%s)" % (port, error))
+            os._exit(0)
+
+
+def serve_connection():
+    # Unbuffered: select() sees the file descriptor, so read-ahead data in a
+    # buffer would look like silence.
+    stdin, stdout = sys.stdin.buffer.raw, sys.stdout.buffer
+    port = read_port_header(stdin)
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.connect(("127.0.0.1", port))
+    log("port %d: relaying for %s" % (port, os.environ.get("TAILCAT_PEER_KEY", "unknown peer")))
+    threading.Thread(target=udp_to_stream, args=(udp, stdout, port), daemon=True).start()
+    while select.select([stdin], [], [], RELAY_IDLE_TIMEOUT)[0]:
+        payload = read_frame(stdin)
+        if payload is None:
+            break
+        try:
+            udp.send(payload)
+        except ConnectionRefusedError:
+            log("port %d: mosh-server is gone" % port)
+            return
+    else:
+        log("port %d: no packet for %ds, relay ends" % (port, RELAY_IDLE_TIMEOUT))
+        return
+    log("port %d: stream closed" % port)
+
+
+# --- client side ------------------------------------------------------------
+
+class Stream:
+    """One TCP connection to the forwarder, with buffered reader and writer."""
+
+    def __init__(self, connection):
+        connection.settimeout(None)
+        self.connection = connection
+        self.reader = connection.makefile("rb")
+        self.writer = connection.makefile("wb")
+
+    def close(self):
+        # Shut down first: a reader thread blocked in recv holds the buffered
+        # reader's lock, and closing that reader would wait on it forever.
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # already disconnected
+        for handle in (self.reader, self.writer, self.connection):
+            try:
+                handle.close()
+            except OSError as error:
+                log("stream close: %s" % error)
+
+
+def forwarder_address(pid):
+    """The address a live "tailcat forward" at pid dials, or None for any other
+    process. After a reboot a pid can name another program, and a recorded port
+    can belong to one."""
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "command="], stdout=subprocess.PIPE, text=True)
+    words = result.stdout.split()
+    if len(words) < 3 or os.path.basename(words[0]) != "tailcat" or words[1] != "forward":
+        return None
+    return next((word for word in words[2:] if not word.startswith("-")), None)
+
+
+def start_forwarder(host, address):
+    """Start a detached "tailcat forward" for the host.
+
+    It maps two local ports: one to the relay (remote port 1, which the
+    server's exec service takes) and one to the host's sshd (remote port 22).
+    Return (pid, relay port, ssh port).
+    """
+    log_file_path = os.path.join(CACHE_DIR, "%s.forward.log" % host)
+    with open(log_file_path, "ab") as forward_log:
+        start_offset = forward_log.tell()
+        process = subprocess.Popen(["tailcat", "forward", address, "0:1", "0:22"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=forward_log, start_new_session=True)
+    deadline = time.monotonic() + FORWARDER_START_TIMEOUT
+    while time.monotonic() < deadline:
+        with open(log_file_path, "rb") as forward_log:
+            forward_log.seek(start_offset)
+            found = dict((int(remote), int(local)) for local, remote in re.findall(
+                rb"forwarding 127\.0\.0\.1:(\d+) -> remote localhost:(\d+)", forward_log.read()))
+        if 1 in found and 22 in found:
+            log("%s: started forwarder pid %d, relay port %d, ssh port %d" % (host, process.pid, found[1], found[22]))
+            return process.pid, found[1], found[22]
+        if process.poll() is not None:
+            break
+        time.sleep(0.2)
+    process.kill()
+    raise SystemExit("mosh-tailcat: tailcat forward for %s did not start. See %s" % (host, log_file_path))
+
+
+def forwarder_answers(ssh_port):
+    """True if the host's sshd banner comes through the forwarder. After the host's
+    listener restarts, a forwarder still runs and listens, but nothing gets through,
+    and it does not recover on its own."""
+    try:
+        with socket.create_connection(("127.0.0.1", ssh_port), timeout=FORWARDER_PROBE_TIMEOUT) as probe:
+            return probe.recv(4) == b"SSH-"
+    except OSError:
+        return False
+
+
+def ensure_forwarder(host, address):
+    """Return (relay port, ssh port) of the host's shared forwarder, starting it if needed.
+
+    All sessions to a host share one forwarder. Two tailcat processes with the
+    same client key are one WireGuard peer at two endpoints, and a redial from
+    the second one times out while the first is alive.
+    """
+    port_file_path = os.path.join(CACHE_DIR, "%s.port" % host)
+    with open(os.path.join(CACHE_DIR, "%s.lock" % host), "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        # The file holds "<pid> <relay port> <ssh port>".
+        try:
+            with open(port_file_path) as port_file:
+                pid, relay_port, ssh_port = (int(field) for field in port_file.read().split())
+            dialed = forwarder_address(pid)
+            if dialed == address and forwarder_answers(ssh_port):
+                return relay_port, ssh_port
+            if dialed is not None:
+                reason = "does not reach the host" if dialed == address else "dials an old address"
+                log("%s: forwarder pid %d %s, replacing it" % (host, pid, reason))
+                # SIGTERM only closes its listeners. It keeps running for open
+                # connections and keeps the client key, which breaks the new forwarder.
+                os.kill(pid, signal.SIGKILL)
+        except (FileNotFoundError, ValueError):
+            pass
+        pid, relay_port, ssh_port = start_forwarder(host, address)
+        with open(port_file_path, "w") as port_file:
+            port_file.write("%d %d %d\n" % (pid, relay_port, ssh_port))
+        return relay_port, ssh_port
+
+
+class TailcatLink:
+    """A local UDP port for mosh-client, carried over a redialing tailcat stream.
+
+    The local port never changes, so mosh-client never notices a redial. Each
+    redial reaches a fresh server relay with a new UDP source port, and
+    mosh-server roams to it, because mosh trusts its key, not the address.
+    """
+
+    def __init__(self, host, address, remote_port):
+        self.host = host
+        self.address = address
+        self.remote_port = remote_port
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 0))
+        self.client_address = None
+        self.stream = None
+        self.last_dial = 0.0
+        self.dial_count = 0
+        self.sent = 0
+        self.received = 0
+        self.dropped = 0
+        self.lock = threading.Lock()
+
+    @property
+    def local_port(self):
+        return self.udp.getsockname()[1]
+
+    def run(self):
+        while True:
+            try:
+                payload, self.client_address = self.udp.recvfrom(MAX_DATAGRAM)
+            except OSError:
+                return  # close() shut the socket
+            self.forward(payload)
+
+    def forward(self, payload):
+        # Drop the packet while no stream is up. mosh resends current state,
+        # so a queued old packet would only add lag.
+        stream = self.live_stream()
+        if stream is None:
+            self.dropped += 1
+            return
+        self.sent += 1
+        try:
+            write_frame(stream.writer, payload)
+        except OSError as error:
+            log("dial %d: write failed (%s)" % (self.dial_count, error))
+            self.drop(stream)
+
+    def live_stream(self):
+        with self.lock:
+            if self.stream is not None:
+                return self.stream
+            if time.monotonic() - self.last_dial < REDIAL_INTERVAL:
+                return None
+            self.stream = self.dial()
+            return self.stream
+
+    def dial(self):
+        self.last_dial = time.monotonic()
+        self.dial_count += 1
+        try:
+            forward_port, _ = ensure_forwarder(self.host, self.address)
+            stream = Stream(socket.create_connection(("127.0.0.1", forward_port), timeout=5))
+            write_frame(stream.writer, FRAME_HEADER.pack(self.remote_port))
+        except OSError as error:
+            log("dial %d: no stream to the forwarder (%s)" % (self.dial_count, error))
+            return None
+        log("dial %d: stream to remote port %d" % (self.dial_count, self.remote_port))
+        threading.Thread(target=self.stream_to_udp, args=(stream, self.dial_count), daemon=True).start()
+        return stream
+
+    def stream_to_udp(self, stream, dial_number):
+        while (payload := read_frame(stream.reader)) is not None:
+            self.received += 1
+            if self.client_address is not None:
+                self.udp.sendto(payload, self.client_address)
+        log("dial %d: stream closed" % dial_number)
+        self.drop(stream)
+
+    def drop(self, stream):
+        stream.close()
+        with self.lock:
+            if self.stream is stream:
+                self.stream = None
+
+    def log_stats(self):
+        last = None
+        while True:
+            time.sleep(STATS_INTERVAL)
+            current = (self.sent, self.received, self.dropped, self.dial_count)
+            if current != last:
+                log("stats: sent %d, received %d, dropped %d, dials %d" % current)
+            last = current
+
+    def close(self):
+        self.udp.close()
+        with self.lock:
+            if self.stream is not None:
+                self.stream.close()
+
+
+def load_address(host):
+    try:
+        with open(HOSTS_FILE) as hosts:
+            entries = dict(line.split(None, 1) for line in hosts if line.strip() and not line.startswith("#"))
+    except FileNotFoundError:
+        raise SystemExit("mosh-tailcat: %s does not exist. Add a line: %s <tailcat-address>" % (HOSTS_FILE, host))
+    if host not in entries:
+        raise SystemExit("mosh-tailcat: %s has no line for %s" % (HOSTS_FILE, host))
+    return entries[host].strip()
+
+
+def start_mosh_server(host, ssh_port, command, colours):
+    """Start mosh-server on the host over ssh through tailcat. Return its (port, key).
+
+    ProxyCommand on the command line overrides the one in ~/.ssh/config, so
+    the login skips ssh-route but keeps User and HostKeyAlias from the config.
+    """
+    forwarded = ["%s=%s" % (name, os.environ[name]) for name in FORWARDED_ENV if name in os.environ]
+    if colours:
+        # Hex, so the escape bytes survive the shell and the environment.
+        forwarded.append("MOSH_TAILCAT_COLOURS=%s" % colours.hex())
+    # -i 127.0.0.1: the server relay sends to loopback. mosh-server forces
+    # TERM itself, so env carries the variables a terminal app checks.
+    remote = ["mosh-server", "new", "-i", "127.0.0.1", "-p", "%d:%d" % MOSH_PORTS, "-c", "256",
+              "-l", "LANG=C.UTF-8", "--", "env", *forwarded, "sh", "-c"]
+    if command:
+        # The login shell runs the command, so its PATH matches an ssh login.
+        remote += ['exec "$SHELL" -lc "$1"', "sh", shlex.join(command)]
+    else:
+        remote += ['exec "$SHELL" -l']
+    proxy = "ProxyCommand=nc 127.0.0.1 %d" % ssh_port
+    result = subprocess.run(["ssh", "-T", "-o", proxy, host, "--", shlex.join(remote)],
+                            stdout=subprocess.PIPE, text=True)
+    match = re.search(r"MOSH CONNECT (\d+) ([A-Za-z0-9/+]+)", result.stdout)
+    if match is None:
+        raise SystemExit("mosh-tailcat: mosh-server did not start on %s (ssh exit %d). Output:\n%s"
+                         % (host, result.returncode, result.stdout))
+    return int(match[1]), match[2]
+
+
+def ask_terminal_colours():
+    """The terminal's answers to the foreground and background colour queries,
+    or b"" when stdin is not a terminal or the terminal does not answer."""
+    if not (os.isatty(0) and os.isatty(1)):
+        return b""
+    saved = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        os.write(1, COLOUR_QUERY)
+        answers = b""
+        deadline = time.monotonic() + COLOUR_QUERY_TIMEOUT
+        while answers.count(b"\033\\") + answers.count(b"\a") < 2 and time.monotonic() < deadline:
+            ready, _, _ = select.select([0], [], [], 0.1)
+            if ready:
+                answers += os.read(0, 256)
+        # Keep only the two replies, not keys typed while waiting for them.
+        return b"".join(COLOUR_REPLY.findall(answers))
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+
+
+def copy_window_size(target):
+    fcntl.ioctl(target, termios.TIOCSWINSZ, fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+
+
+def write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def relay_terminal(child, answers):
+    """Copy the terminal to the child's pty and back until the child closes it,
+    and send the colour answers to the child while tmux starts."""
+    started = time.monotonic()
+    last_sent = None
+    sources = [0, child]
+    while True:
+        elapsed = time.monotonic() - started
+        if elapsed < COLOUR_REPEAT_FOR and (last_sent is None or elapsed - last_sent >= COLOUR_REPEAT_INTERVAL):
+            write_all(child, answers)
+            last_sent = elapsed
+        try:
+            ready, _, _ = select.select(sources, [], [], COLOUR_REPEAT_INTERVAL)
+        except InterruptedError:
+            continue
+        if 0 in ready:
+            typed = os.read(0, 4096)
+            if not typed:
+                sources.remove(0)
+            write_all(child, typed)
+        if child in ready:
+            try:
+                shown = os.read(child, 65536)
+            except OSError:
+                return
+            if not shown:
+                return
+            write_all(1, shown)
+
+
+def run_with_colours(argv, env, answers):
+    """Run argv in a pty behind this process, so the colour answers can join
+    the terminal input. Return its exit code."""
+    pid, child = pty.fork()
+    if pid == 0:
+        os.execvpe(argv[0], argv, env)
+    copy_window_size(child)
+    signal.signal(signal.SIGWINCH, lambda *_: copy_window_size(child))
+    saved = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        relay_terminal(child, answers)
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+        os.close(child)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+def run_session(host, address, remote_port, key, colours):
+    """Relay through tailcat while mosh-client runs. Return its exit code."""
+    link = TailcatLink(host, address, remote_port)
+    threading.Thread(target=link.run, daemon=True).start()
+    threading.Thread(target=link.log_stats, daemon=True).start()
+    log("session: remote port %d, local port %d" % (remote_port, link.local_port))
+    argv = ["mosh-client", "127.0.0.1", str(link.local_port)]
+    env = dict(os.environ, MOSH_KEY=key)
+    try:
+        if colours:
+            log("session: sending the terminal colours to tmux")
+            return run_with_colours(argv, env, colours)
+        return subprocess.run(argv, env=env).returncode
+    finally:
+        link.close()
+
+
+def proxy(host):
+    """Act as an ssh ProxyCommand: connect stdio to the host's sshd through tailcat."""
+    _, ssh_port = ensure_forwarder(host, load_address(host))
+    os.execvp("nc", ["nc", "127.0.0.1", str(ssh_port)])
+
+
+def connect(host, command):
+    """Start a mosh session. Exit EX_UNAVAILABLE if it cannot be set up, so a
+    caller can tell "no session" from "the session ended"."""
+    # Ask before anything else reads the terminal, ssh included.
+    colours = ask_terminal_colours()
+    is_tmux = bool(command) and os.path.basename(command[0]) == "tmux"
+    try:
+        address = load_address(host)
+        # The ssh login itself goes through the forwarder.
+        _, ssh_port = ensure_forwarder(host, address)
+        remote_port, key = start_mosh_server(host, ssh_port, command, colours)
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            sys.stderr.write("%s\n" % error.code)
+            sys.exit(EX_UNAVAILABLE)
+        raise
+    sys.exit(run_session(host, address, remote_port, key, colours if is_tmux else b""))
+
+
+def run_with_passed_colours(command):
+    """Run the command, sending it the colours that mosh-tailcat passed to
+    this host. Without them, or without a terminal, run it unchanged."""
+    try:
+        colours = bytes.fromhex(os.environ.get("MOSH_TAILCAT_COLOURS", ""))
+    except ValueError:
+        colours = b""
+    if not (colours and os.isatty(0) and os.isatty(1)):
+        os.execvp(command[0], command)
+    sys.exit(run_with_colours(command, dict(os.environ), colours))
+
+
+def extend_path():
+    """Append TOOL_DIRS to PATH for this process and every child, ssh included."""
+    current = os.environ.get("PATH", "").split(os.pathsep)
+    extra = [os.path.expanduser(directory) for directory in TOOL_DIRS]
+    os.environ["PATH"] = os.pathsep.join(current + [d for d in extra if d not in current])
+
+
+def main():
+    global log_path
+    extend_path()
+    arguments = sys.argv[1:]
+    if arguments == ["server"]:
+        serve_connection()
+        return
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    log_path = CLIENT_LOG
+    if len(arguments) > 2 and arguments[:2] == ["colours", "--"]:
+        run_with_passed_colours(arguments[2:])
+    elif len(arguments) == 2 and arguments[0] == "proxy":
+        proxy(arguments[1])
+    elif len(arguments) == 1:
+        connect(arguments[0], [])
+    elif len(arguments) > 2 and arguments[1] == "--":
+        connect(arguments[0], arguments[2:])
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,49 @@
+theme = "jetbrains_dark"
+
+[editor]
+scrolloff = 8
+line-number = "relative"
+cursorline = true
+bufferline = "multiple"
+color-modes = true
+
+# My work repos use a 120-character line length.
+rulers = [120]
+text-width = 120
+
+editor-config = true
+auto-format = true
+insert-final-newline = true
+true-color = true
+undercurl = true
+
+[editor.cursor-shape]
+normal = "block"
+insert = "bar"
+select = "underline"
+
+[editor.lsp]
+display-progress-messages = true
+display-messages = true
+auto-signature-help = true
+display-signature-help-docs = true
+display-inlay-hints = false
+
+[editor.indent-guides]
+render = true
+character = "┊"
+skip-levels = 1
+
+[editor.file-picker]
+hidden = false
+git-ignore = true
+git-global = true
+git-exclude = true
+follow-symlinks = true
+
+[editor.inline-diagnostics]
+cursor-line = "warning"
+other-lines = "disable"
+prefix-len = 1
+max-wrap = 20
+max-diagnostics = 3

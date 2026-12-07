@@ -1,0 +1,27 @@
+# Config items that claude-profile-sync carries into a profile folder.
+#
+# One item per line, relative to the source config directory. A missing item is
+# skipped without an error, so listing something you do not have is harmless.
+# Lines starting with # are comments.
+#
+# To use your own list without editing this file, put a copy at
+#   $XDG_CONFIG_HOME/claude-profile/shared-items.txt   (default ~/.config/...)
+# or point CLAUDE_PROFILE_SHARED_ITEMS at any file.
+
+CLAUDE.md
+AGENTS.md
+settings.json
+settings.local.json
+agents
+skills
+commands
+rules
+plugins
+output-styles
+keybindings.json
+statusline-command.sh
+
+# Items below this marker are private by default. The script asks before it
+# carries them, because they usually hold notes you did not mean to share.
+[private]
+memory

@@ -1,0 +1,14 @@
+{
+  "name": "browser",
+  "description": "Reuse of logged-in browser sessions in headless automation.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "browser",
+    "playwright",
+    "auth"
+  ]
+}

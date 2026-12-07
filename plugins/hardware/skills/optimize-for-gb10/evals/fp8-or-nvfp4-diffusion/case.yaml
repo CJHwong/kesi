@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: fp8-or-nvfp4-diffusion
+expected_outcome: |
+  Gives measured guidance: eager FP8 often loses to bf16 on diffusion shapes, NVFP4 W4A4 wins on large shapes with activation-quant overhead, the 1 PFLOP is sparse, and quality must be gated.

@@ -1,0 +1,15 @@
+{
+  "name": "distill",
+  "description": "Pipeline that distills insights from any URL data source (browser history, bookmark exports, CSV/URL dumps) into a tagged Obsidian knowledge base.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "obsidian",
+    "bookmarks",
+    "browser-history",
+    "research"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "media",
+  "description": "Recordings: transcription, frame audit, and terminal demos.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "keywords": [
+    "recording",
+    "transcription",
+    "terminal",
+    "demo"
+  ]
+}

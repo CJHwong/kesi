@@ -1,0 +1,56 @@
+# Config items that codex-profile-sync carries into a Codex profile home.
+#
+# One item per line, relative to the source CODEX_HOME. A missing item is
+# skipped without an error, so listing something you do not have is harmless.
+# Lines starting with # are comments.
+#
+# To use your own list without editing this file, put a copy at
+#   $XDG_CONFIG_HOME/codex-profile/shared-items.txt   (default ~/.config/...)
+# or point CODEX_PROFILE_SHARED_ITEMS at any file.
+
+AGENTS.md
+config.toml
+hooks.json
+rules
+agents
+skills
+plugins
+ollama-launch.config.toml
+
+# Items below this marker are private by default. The script asks before it
+# carries them.
+[private]
+memories
+
+# Never list these here. Session history and the state databases belong in
+# inherited-items.txt, where scenario 2 links them and never copies them. The
+# script refuses them in this list.
+#
+#   sessions                       rollout files, indexed by the state database
+#   session_index.jsonl            thread titles, written by the CLI
+#   history.jsonl                  prompt history
+#   state_*.sqlite                 session state, with WAL
+#   thread_history_*               thread database
+#   shell_snapshots                shell state per session
+#
+# Never list these in any list. The script refuses them everywhere:
+#
+#   auth.json                      the credential itself
+#   installation_id                identifies one install
+#   .codex-global-state.json       window state, rewritten by the app
+#   browser-profiles               cookies and logged-in sessions
+#
+# Never list these either. They are per-profile runtime state, not history:
+#
+#   logs_*                         log database
+#   goals_*                        goal database
+#   memories_*                     memory database
+#   queue_*                        message queue
+#   model.json                     model selection, written by the CLI
+#   models_cache.json              model catalog cache
+#   .tmp, tmp, cache, log          runtime directories
+#   app-server-*                   live app server state
+#   thread-writer-locks            live write locks
+#   tui-thread-reference-capabilities  live TUI state
+#   packages, vendor_imports       regenerated downloads
+#   .stfolder, .stignore           Syncthing markers

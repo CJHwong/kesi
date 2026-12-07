@@ -1,0 +1,910 @@
+#!/usr/bin/env bash
+#
+# Set up a Claude Code profile folder.
+#
+#   auth mode    writes this machine's Keychain token into the profile
+#   config mode  carries config into the profile and never touches a token
+#
+# The two modes are independent and run in either order. See SKILL.md.
+
+set -Eeuo pipefail
+
+default_source_dir="$HOME/.claude"
+default_keychain_service="Claude Code-credentials"
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+bundled_items_file="$script_dir/shared-items.txt"
+user_items_file="${XDG_CONFIG_HOME:-$HOME/.config}/claude-profile/shared-items.txt"
+bundled_inherited_file="$script_dir/inherited-items.txt"
+user_inherited_file="${XDG_CONFIG_HOME:-$HOME/.config}/claude-profile/inherited-items.txt"
+
+shared_items=()
+private_items=()
+state_items=()
+
+fail() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+require_command() {
+  local command_name="$1"
+
+  command -v "$command_name" >/dev/null 2>&1 || fail "required command not found: $command_name"
+}
+
+resolve_items_file() {
+  if [ -n "${CLAUDE_PROFILE_SHARED_ITEMS:-}" ]; then
+    [ -f "$CLAUDE_PROFILE_SHARED_ITEMS" ] \
+      || fail "CLAUDE_PROFILE_SHARED_ITEMS points at no file: $CLAUDE_PROFILE_SHARED_ITEMS"
+    printf '%s\n' "$CLAUDE_PROFILE_SHARED_ITEMS"
+    return
+  fi
+
+  if [ -f "$user_items_file" ]; then
+    printf '%s\n' "$user_items_file"
+    return
+  fi
+
+  [ -f "$bundled_items_file" ] || fail "no shared-items file found: $bundled_items_file"
+  printf '%s\n' "$bundled_items_file"
+}
+
+resolve_inherited_file() {
+  if [ -n "${CLAUDE_PROFILE_INHERITED_ITEMS:-}" ]; then
+    [ -f "$CLAUDE_PROFILE_INHERITED_ITEMS" ] \
+      || fail "CLAUDE_PROFILE_INHERITED_ITEMS points at no file: $CLAUDE_PROFILE_INHERITED_ITEMS"
+    printf '%s\n' "$CLAUDE_PROFILE_INHERITED_ITEMS"
+    return
+  fi
+
+  if [ -f "$user_inherited_file" ]; then
+    printf '%s\n' "$user_inherited_file"
+    return
+  fi
+
+  [ -f "$bundled_inherited_file" ] || fail "no inherited-items file found: $bundled_inherited_file"
+  printf '%s\n' "$bundled_inherited_file"
+}
+
+# State items are layered on top of the config list, so the two scenarios differ
+# by which lists load, not by which code path runs.
+load_state_items() {
+  local items_file="$1"
+  local line
+
+  state_items=()
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+    state_items+=("$line")
+  done < "$items_file"
+
+  [ "${#state_items[@]}" -gt 0 ] || fail "no items listed in $items_file"
+}
+
+load_shared_items() {
+  local items_file="$1"
+  local line
+  local reading_private=false
+
+  shared_items=()
+  private_items=()
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+
+    if [ "$line" = "[private]" ]; then
+      reading_private=true
+      continue
+    fi
+
+    if [ "$reading_private" = true ]; then
+      private_items+=("$line")
+    else
+      shared_items+=("$line")
+    fi
+  done < "$items_file"
+
+  [ "${#shared_items[@]}" -gt 0 ] || fail "no items listed in $items_file"
+}
+
+expand_user_path() {
+  local entered_path="$1"
+
+  case "$entered_path" in
+    "~") printf '%s\n' "$HOME" ;;
+    \~/*) printf '%s/%s\n' "$HOME" "${entered_path#"~/"}" ;;
+    /*) printf '%s\n' "$entered_path" ;;
+    *) printf '%s/%s\n' "$PWD" "$entered_path" ;;
+  esac
+}
+
+trim_trailing_slash() {
+  local path_value="$1"
+
+  if [ "$path_value" = "/" ]; then
+    printf '/\n'
+    return
+  fi
+
+  printf '%s\n' "${path_value%/}"
+}
+
+ask_yes_no() {
+  local prompt_text="$1"
+  local default_answer="$2"
+  local response
+
+  while true; do
+    if [ "$default_answer" = "y" ]; then
+      read -r -p "$prompt_text [Y/n] " response
+      response="${response:-y}"
+    else
+      read -r -p "$prompt_text [y/N] " response
+      response="${response:-n}"
+    fi
+
+    case "$response" in
+      y|Y|yes|YES) return 0 ;;
+      n|N|no|NO) return 1 ;;
+      *) printf 'Please answer yes or no.\n' >&2 ;;
+    esac
+  done
+}
+
+directory_mode() {
+  command stat -f '%Lp' "$1" 2>/dev/null \
+    || command stat -c '%a' "$1" 2>/dev/null \
+    || printf ''
+}
+
+secure_profile_dir() {
+  local target_dir="$1"
+  local current_mode
+
+  current_mode="$(directory_mode "$target_dir")"
+  command mkdir -p "$target_dir"
+
+  # A profile holds a live credential. At 755 any other account on the machine
+  # can read token.json, so tighten the directory as well as the files.
+  if [ "$(directory_mode "$target_dir")" != "700" ]; then
+    command chmod 700 "$target_dir"
+    if [ -n "$current_mode" ]; then
+      printf 'tightened the profile directory from %s to 700\n' "$current_mode"
+    fi
+  fi
+}
+
+secure_profile_files() {
+  local target_dir="$1"
+  local credential_file
+  local current_mode
+
+  # A profile that arrived by copy or unzip loses its original mode and lands
+  # world-readable, so repair whatever is actually there rather than assuming.
+  for credential_file in token.json settings.json; do
+    [ -f "$target_dir/$credential_file" ] || continue
+    [ ! -L "$target_dir/$credential_file" ] || continue
+    current_mode="$(directory_mode "$target_dir/$credential_file")"
+    [ "$current_mode" = "600" ] && continue
+    command chmod 600 "$target_dir/$credential_file"
+    printf 'tightened %s from %s to 600\n' "$credential_file" "${current_mode:-an unknown mode}"
+  done
+}
+
+target_path_is_usable() {
+  local target_dir="$1"
+
+  case "$target_dir" in
+    "" | / | //)
+      printf 'error: refusing to use %s as the target.\n' "${target_dir:-an empty path}" >&2
+      return 1
+      ;;
+  esac
+
+  if [ "$target_dir" = "$HOME" ]; then
+    printf 'error: refusing to use the home directory as the target.\n' >&2
+    return 1
+  fi
+
+  if [ -L "$target_dir" ]; then
+    printf 'error: the profile folder is a symlink.\n' >&2
+    return 1
+  fi
+
+  if [ -e "$target_dir" ] && [ ! -d "$target_dir" ]; then
+    printf 'error: the profile folder exists and is not a directory.\n' >&2
+    return 1
+  fi
+
+  return 0
+}
+
+read_target_directory() {
+  local entered_path
+  local candidate_dir
+
+  printf 'A relative path resolves against %s\n' "$PWD"
+
+  while true; do
+    read -r -p "Profile folder: " entered_path
+    entered_path="${entered_path:-}"
+
+    if [ -z "$entered_path" ]; then
+      printf 'error: the profile folder is required.\n' >&2
+      continue
+    fi
+
+    candidate_dir="$(expand_user_path "$entered_path")"
+    candidate_dir="$(trim_trailing_slash "$candidate_dir")"
+
+    if target_path_is_usable "$candidate_dir"; then
+      target_dir="$candidate_dir"
+      printf 'Profile: %s\n' "$target_dir"
+      return 0
+    fi
+
+    ask_yes_no "Enter a different profile folder?" y || fail "cancelled"
+  done
+}
+
+contains_auth_setting() {
+  local settings_file="$1"
+
+  command grep -Eiq \
+    'apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN' \
+    "$settings_file"
+}
+
+describe_token_file() {
+  local token_file="$1"
+
+  command python3 - "$token_file" <<'PY' 2>/dev/null || printf 'unreadable\n'
+import json
+import sys
+import time
+
+with open(sys.argv[1], encoding="utf-8") as token_handle:
+    credential = json.load(token_handle)
+
+oauth = credential.get("claudeAiOauth") or credential
+if not oauth.get("accessToken"):
+    print("no access token")
+    raise SystemExit(0)
+
+expires_at = oauth.get("expiresAt")
+if not expires_at:
+    print("a token with an unknown expiry")
+elif expires_at < time.time() * 1000:
+    print("an EXPIRED token")
+else:
+    print("a token that expires in %dh" % ((expires_at - time.time() * 1000) // 3600000))
+PY
+}
+
+credential_rank() {
+  case "$1" in
+    claudeAiOauth) printf '3\n' ;;
+    claudeAiOauth-expired) printf '2\n' ;;
+    mcpOAuth) printf '1\n' ;;
+    *) printf '0\n' ;;
+  esac
+}
+
+better_credential() {
+  local candidate_kind="$1"
+  local candidate_date="$2"
+  local candidate_rank
+  local current_rank
+
+  candidate_rank="$(credential_rank "$candidate_kind")"
+  current_rank="$(credential_rank "$best_kind")"
+
+  if [ "$candidate_rank" -gt "$current_rank" ]; then
+    return 0
+  fi
+
+  if [ "$candidate_rank" -gt 0 ] \
+    && [ "$candidate_rank" -eq "$current_rank" ] \
+    && [[ "$candidate_date" > "$best_date" ]]; then
+    return 0
+  fi
+
+  return 1
+}
+
+install_shared_item() {
+  local sync_mode="$1"
+  local source_dir="$2"
+  local target_dir="$3"
+  local item_name="$4"
+  local preserve_existing="${5:-false}"
+  local source_item="$source_dir/$item_name"
+  local target_item="$target_dir/$item_name"
+
+  if [ ! -e "$source_item" ] && [ ! -L "$source_item" ]; then
+    return 0
+  fi
+
+  # A real directory may hold work that is not in the source, so replacing it
+  # silently would lose data. Keep it and say so instead.
+  if [ -d "$target_item" ] && [ ! -L "$target_item" ]; then
+    printf 'kept: %s (delete the directory to refresh it)\n' "$item_name"
+    return 0
+  fi
+
+  # A state item that already has content is session history the profile
+  # recorded itself. Linking over it would discard that history rather than
+  # merge it, so stop and let the user decide. See references/inherit-existing.md.
+  if [ "$preserve_existing" = true ] && [ -s "$target_item" ] && [ ! -L "$target_item" ]; then
+    printf 'kept: %s (this profile has its own; see references/inherit-existing.md)\n' \
+      "$item_name"
+    return 0
+  fi
+
+  if [ -e "$target_item" ] || [ -L "$target_item" ]; then
+    command rm -f "$target_item"
+  fi
+
+  case "$sync_mode" in
+    symlink)
+      command ln -s "$source_item" "$target_item"
+      printf 'linked: %s\n' "$item_name"
+      ;;
+    copy)
+      if [ -f "$source_item" ]; then
+        command cp -aL "$source_item" "$target_dir/"
+      else
+        command cp -a "$source_item" "$target_dir/"
+      fi
+      printf 'copied: %s\n' "$item_name"
+      ;;
+    *)
+      fail "unknown synchronization mode: $sync_mode"
+      ;;
+  esac
+}
+
+extract_keychain_credential() {
+  local service_name
+  local metadata
+  local creation_date
+  local credential_value
+  local credential_kind
+
+  require_command security
+  require_command python3
+  require_command grep
+  require_command head
+  require_command sed
+  require_command sort
+
+  best_service=""
+  best_date=""
+  best_value=""
+  best_kind=""
+
+  while IFS= read -r service_name; do
+    metadata="$(command security find-generic-password -s "$service_name" 2>/dev/null)" || continue
+    creation_date="$(printf '%s' "$metadata" | command grep -oE '[0-9]{14}Z' | command head -1 || true)"
+    [ -n "$creation_date" ] || continue
+    credential_value="$(command security find-generic-password -s "$service_name" -w 2>/dev/null)" || continue
+    credential_kind="$(printf '%s' "$credential_value" | command python3 -c 'import json,sys,time
+try:
+    value = json.load(sys.stdin)
+    oauth = value.get("claudeAiOauth") or {}
+    if oauth.get("accessToken"):
+        print("claudeAiOauth" if oauth.get("expiresAt", 0) > time.time() * 1000 else "claudeAiOauth-expired")
+    elif "mcpOAuth" in value:
+        print("mcpOAuth")
+    else:
+        print("other")
+except Exception:
+    print("invalid")' 2>/dev/null)" || continue
+    [ "$credential_kind" = "invalid" ] && continue
+
+    if better_credential "$credential_kind" "$creation_date"; then
+      best_service="$service_name"
+      best_date="$creation_date"
+      best_value="$credential_value"
+      best_kind="$credential_kind"
+    fi
+  done < <(
+    command security dump-keychain 2>/dev/null \
+      | command grep -oE '"svce"<blob>="Claude Code-credentials(-[a-f0-9]+)?"' \
+      | command sed -E 's/.*="(.*)"/\1/' \
+      | command sort -u
+  )
+
+  [ -n "$best_service" ] || fail "no usable Claude credential exists in the Keychain"
+
+  # Claude Code stores the default config directory's credential under the bare
+  # service name. Every other entry belongs to some other profile, possibly to
+  # another person, so recency alone is the wrong way to choose.
+  if [ "$best_service" != "$default_keychain_service" ]; then
+    if command security find-generic-password -s "$default_keychain_service" >/dev/null 2>&1; then
+      default_value="$(command security find-generic-password -s "$default_keychain_service" -w 2>/dev/null || true)"
+      if [ -n "$default_value" ]; then
+        best_service="$default_keychain_service"
+        best_value="$default_value"
+        best_kind="claudeAiOauth"
+      fi
+    else
+      printf 'warning: no credential for the default config directory.\n' >&2
+      printf 'Using %s, which belongs to another profile. Check whose it is\n' "$best_service" >&2
+      printf 'before you use the result.\n' >&2
+    fi
+  fi
+
+  access_token="$(printf '%s' "$best_value" | command python3 -c 'import json,sys
+value = json.load(sys.stdin)
+oauth = value.get("claudeAiOauth") or value
+print(oauth.get("accessToken") or "")')" \
+    || fail "could not read the Keychain access token"
+  [ -n "$access_token" ] || fail "the Keychain credential has no access token"
+}
+
+write_token_file() {
+  local target_dir="$1"
+
+  umask 077
+  printf '%s\n' "$best_value" > "$target_dir/token.json"
+  command chmod 600 "$target_dir/token.json"
+}
+
+apply_token_to_settings() {
+  local target_dir="$1"
+  local settings_file="$target_dir/settings.json"
+
+  [ ! -L "$settings_file" ] || fail "settings.json must be a local file, not a symlink"
+  if [ -e "$settings_file" ] && [ ! -f "$settings_file" ]; then
+    fail "settings.json is not a regular file: $settings_file"
+  fi
+
+  umask 077
+  command python3 - "$target_dir" <<'PY'
+import json
+import os
+import sys
+
+target_dir = sys.argv[1]
+token_path = os.path.join(target_dir, "token.json")
+settings_path = os.path.join(target_dir, "settings.json")
+
+with open(token_path, encoding="utf-8") as token_file:
+    credential = json.load(token_file)
+
+oauth = credential.get("claudeAiOauth") or credential
+access_token = oauth.get("accessToken") or ""
+if not access_token:
+    raise SystemExit("the token file has no access token")
+
+if os.path.islink(settings_path):
+    raise SystemExit("settings.json is a symlink")
+
+settings = {}
+if os.path.exists(settings_path):
+    with open(settings_path, encoding="utf-8") as settings_file:
+        settings = json.load(settings_file)
+
+settings.pop("apiKeyHelper", None)
+environment = dict(settings.get("env") or {})
+environment["ANTHROPIC_AUTH_TOKEN"] = access_token
+settings["env"] = environment
+
+temporary_path = settings_path + ".tmp"
+with open(temporary_path, "w", encoding="utf-8") as settings_file:
+    json.dump(settings, settings_file, indent=2)
+    settings_file.write("\n")
+os.chmod(temporary_path, 0o600)
+os.replace(temporary_path, settings_path)
+PY
+
+  command chmod 600 "$settings_file"
+}
+
+profile_keychain_service() {
+  local target_dir="$1"
+
+  # Claude Code derives its credential entry from the config directory path,
+  # so a profile only self-refreshes if the entry sits under this exact name.
+  command python3 -c 'import hashlib, sys, unicodedata
+path = unicodedata.normalize("NFC", sys.argv[1])
+print("Claude Code-credentials-" + hashlib.sha256(path.encode("utf-8")).hexdigest()[:8])' "$target_dir"
+}
+
+install_token_into_keychain() {
+  local target_dir="$1"
+  local service="$2"
+  local account="${USER:-claude-code-user}"
+
+  command python3 - "$target_dir/token.json" "$service" "$account" <<'PY'
+import hashlib
+import json
+import subprocess
+import sys
+
+token_path, service, account = sys.argv[1], sys.argv[2], sys.argv[3]
+
+with open(token_path, encoding="utf-8") as handle:
+    credential = json.load(handle)
+
+oauth = credential.get("claudeAiOauth") or credential
+if not oauth.get("accessToken"):
+    raise SystemExit("the token file has no access token")
+
+payload = json.dumps(credential, separators=(",", ":"))
+result = subprocess.run(
+    ["security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", payload],
+    capture_output=True, text=True)
+if result.returncode != 0:
+    raise SystemExit((result.stderr or result.stdout).strip())
+
+# Read it back rather than trust the write.
+check = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
+                       capture_output=True, text=True).stdout.strip()
+stored = (json.loads(check).get("claudeAiOauth") or {}).get("refreshToken")
+if stored != oauth.get("refreshToken"):
+    raise SystemExit("the Keychain entry did not take the new value")
+PY
+}
+
+remove_env_token() {
+  local target_dir="$1"
+
+  # An env token shadows the Keychain credential, so leaving it defeats the
+  # install and the profile would still never refresh.
+  command python3 - "$target_dir" <<'PY'
+import json
+import os
+import sys
+
+settings_path = os.path.join(sys.argv[1], "settings.json")
+if not os.path.exists(settings_path) or os.path.islink(settings_path):
+    raise SystemExit(0)
+
+with open(settings_path, encoding="utf-8") as handle:
+    settings = json.load(handle)
+
+environment = dict(settings.get("env") or {})
+if environment.pop("ANTHROPIC_AUTH_TOKEN", None) is None:
+    raise SystemExit(0)
+
+settings["env"] = environment
+temporary_path = settings_path + ".tmp"
+with open(temporary_path, "w", encoding="utf-8") as handle:
+    json.dump(settings, handle, indent=2)
+    handle.write("\n")
+os.chmod(temporary_path, 0o600)
+os.replace(temporary_path, settings_path)
+PY
+}
+
+choose_token_wiring() {
+  local target_dir="$1"
+  local service
+  local answer
+
+  service="$(profile_keychain_service "$target_dir")"
+
+  printf '\nThis profile already holds a token. Choose how Claude Code uses it.\n\n'
+  printf '  1) settings   Write the token into settings.json.\n'
+  printf '                Nothing renews it, so it stops working when it expires.\n'
+  printf '                The banner shows "API Usage Billing" instead of the plan.\n'
+  printf '                The owner keeps using their account, undisturbed.\n\n'
+  printf '  2) keychain   Hand the credential to Claude Code, as %s.\n' "$service"
+  printf '                It shows the real plan and renews the token itself.\n'
+  printf '                Warning: the first renewal rotates the token. Every other\n'
+  printf '                copy of that credential then stops working, including the\n'
+  printf '                owner one on their own computer.\n\n'
+  printf 'Two computers cannot share one credential for long. The first machine to\n'
+  printf 'renew rotates the token and locks the second one out. If both machines\n'
+  printf 'install it, they fight, and whichever renews second is logged out. Give\n'
+  printf 'each machine its own login when both need to keep working.\n\n'
+
+  read -r -p "Mode [1]: " answer
+  answer="${answer:-1}"
+
+  case "$answer" in
+    1|settings)
+      apply_token_to_settings "$target_dir"
+      printf 'wired the token into settings.json; nothing will renew it\n'
+      ;;
+    2|keychain)
+      if install_token_into_keychain "$target_dir" "$service"; then
+        remove_env_token "$target_dir"
+        printf 'installed as %s; Claude Code now renews this credential\n' "$service"
+        printf 'undo with: security delete-generic-password -s %q -a %q\n' \
+          "$service" "${USER:-claude-code-user}"
+      else
+        fail "could not install the credential into the Keychain"
+      fi
+      ;;
+    *)
+      fail "choose 1, 2, settings, or keychain"
+      ;;
+  esac
+}
+
+# Add or replace one managed block in the user's machine-local zsh file.
+# A linked ~/.zshrc belongs to a dotfiles repo, so the block goes in the file
+# that repo never owns. An unmanaged definition of the same command stops the
+# write, because zsh resolves the first definition and the new one would never run.
+install_shell_snippet() {
+  local snippet_name="$1"
+  local snippet_body="$2"
+  local rc_file="${ZDOTDIR:-$HOME}/.zshrc.local"
+
+  ask_yes_no "Add this to $rc_file?" n || return 0
+
+  if command python3 - "$rc_file" "$snippet_name" "$snippet_body" <<'PY'
+import os
+import re
+import sys
+import time
+
+rc_path, name, body = sys.argv[1], sys.argv[2], sys.argv[3]
+begin = f"# >>> {name} >>>"
+end = f"# <<< {name} <<<"
+command_name = name.split()[-1]
+
+try:
+    with open(rc_path, encoding="utf-8") as handle:
+        text = handle.read()
+except FileNotFoundError:
+    text = ""
+
+if begin in text and end in text:
+    start = text.index(begin)
+    stop = text.index(end) + len(end)
+    text = text[:start] + text[stop:]
+
+pattern = re.compile(
+    rf"^\s*(alias\s+{re.escape(command_name)}=|{re.escape(command_name)}\s*\(\)\s*\{{|function\s+{re.escape(command_name)}\b)",
+    re.MULTILINE,
+)
+conflicts = [number + 1 for number, line in enumerate(text.splitlines()) if pattern.match(line)]
+if conflicts:
+    print(
+        f"kept: {command_name} is defined outside the managed block at line(s) "
+        f"{', '.join(map(str, conflicts))}. Remove that definition first."
+    )
+    raise SystemExit(1)
+
+block = f"{begin}\n{body}\n{end}\n"
+if text and not text.endswith("\n"):
+    text += "\n"
+text = text.rstrip("\n") + "\n\n" + block
+
+mode = 0o644
+backup = rc_path + ".backup-" + time.strftime("%Y%m%d-%H%M%S")
+if os.path.exists(rc_path):
+    mode = os.stat(rc_path).st_mode & 0o777
+    with open(rc_path, encoding="utf-8") as handle:
+        original = handle.read()
+    with open(backup, "w", encoding="utf-8") as handle:
+        handle.write(original)
+    os.chmod(backup, 0o600)
+
+temporary = rc_path + ".tmp"
+with open(temporary, "w", encoding="utf-8") as handle:
+    handle.write(text)
+os.chmod(temporary, mode)
+os.replace(temporary, rc_path)
+print(f"updated {rc_path}")
+PY
+  then
+    return 0
+  fi
+
+  printf 'warning: the shell file was not changed.\n' >&2
+  return 1
+}
+
+run_auth_mode() {
+  local target_dir="$1"
+
+  extract_keychain_credential
+  secure_profile_dir "$target_dir"
+  write_token_file "$target_dir"
+  apply_token_to_settings "$target_dir"
+  secure_profile_files "$target_dir"
+
+  printf '\nCarried the token from %s (%s).\n' "$best_service" "$best_kind"
+  printf 'The profile now holds %s\n' "$(describe_token_file "$target_dir/token.json")"
+  printf '\nThis is a copy of your credential, and nothing renews it. The profile\n'
+  printf 'stops working when that token expires, and the banner reads\n'
+  printf '"API Usage Billing" rather than your plan.\n'
+  printf 'For a second profile that keeps working, run /login inside it instead.\n'
+  printf 'That mints a separate credential, so the two profiles never collide.\n' 
+
+  printf '\nCredential status:\n'
+  command "$script_dir/claude-profile-check" --gate "$target_dir" || true
+
+  best_value=""
+  access_token=""
+}
+
+run_config_mode() {
+  local target_dir="$1"
+  local source_dir
+  local source_input
+  local sync_mode
+  local sync_mode_input
+  local settings_item
+  local settings_file
+  local skip_settings_json=false
+  local skip_settings_local_json=false
+  local item_name
+  local item_sync_mode
+  local scenario_input
+  local inherit_state=false
+  local items_file
+  local inherited_file
+
+  read -r -p "Source config directory [$default_source_dir]: " source_input
+  source_input="${source_input:-$default_source_dir}"
+  source_dir="$(expand_user_path "$source_input")"
+  source_dir="$(trim_trailing_slash "$source_dir")"
+
+  [ -d "$source_dir" ] || fail "source directory does not exist: $source_dir"
+  [ "$source_dir" != "$target_dir" ] || fail "source and target directories are identical"
+
+  printf '\nChoose what this profile inherits:\n'
+  printf '  1) config only  The profile keeps its own transcripts and prompt history.\n'
+  printf '  2) everything   The profile shares the source transcripts and history.\n'
+  read -r -p "Scenario [1]: " scenario_input
+  scenario_input="${scenario_input:-1}"
+
+  case "$scenario_input" in
+    1|config) inherit_state=false ;;
+    2|everything|inherit) inherit_state=true ;;
+    *) fail "choose 1, 2, config, or everything" ;;
+  esac
+
+  items_file="$(resolve_items_file)"
+  load_shared_items "$items_file"
+  printf 'Config items come from %s\n' "$items_file"
+
+  if [ "$inherit_state" = true ]; then
+    inherited_file="$(resolve_inherited_file)"
+    load_state_items "$inherited_file"
+    printf 'State items come from %s\n' "$inherited_file"
+  fi
+
+  printf '\nChoose the config synchronization mode:\n'
+  printf '  1) symlink  Share live config items.\n'
+  printf '  2) copy     Create a config snapshot.\n'
+  read -r -p "Mode [1]: " sync_mode_input
+  sync_mode_input="${sync_mode_input:-1}"
+
+  case "$sync_mode_input" in
+    1|symlink) sync_mode="symlink" ;;
+    2|copy) sync_mode="copy" ;;
+    *) fail "choose 1, 2, symlink, or copy" ;;
+  esac
+
+  for settings_item in settings.json settings.local.json; do
+    settings_file="$source_dir/$settings_item"
+    [ -f "$settings_file" ] || continue
+    contains_auth_setting "$settings_file" || continue
+
+    printf '\nWarning: %s contains auth-related configuration.\n' "$settings_item"
+    printf 'Sharing it may carry a credential into this profile.\n'
+    if ! ask_yes_no "Share $settings_item anyway?" n; then
+      if [ "$settings_item" = "settings.json" ]; then
+        skip_settings_json=true
+      else
+        skip_settings_local_json=true
+      fi
+    fi
+  done
+
+  if [ "${#private_items[@]}" -gt 0 ]; then
+    printf '\nThe items marked private are: %s\n' "${private_items[*]}"
+    if ask_yes_no "Also carry the private items?" n; then
+      shared_items+=("${private_items[@]}")
+    fi
+  fi
+
+  secure_profile_dir "$target_dir"
+  printf '\nCreating %s config at %s\n\n' "$sync_mode" "$target_dir"
+
+  for item_name in "${shared_items[@]}"; do
+    if [ "$item_name" = "settings.json" ] && [ "$skip_settings_json" = true ]; then
+      printf 'skipped: %s\n' "$item_name"
+      continue
+    fi
+
+    if [ "$item_name" = "settings.local.json" ] && [ "$skip_settings_local_json" = true ]; then
+      printf 'skipped: %s\n' "$item_name"
+      continue
+    fi
+
+    # settings.json stays a local copy so the auth line can be written into it
+    # without editing the source config directory.
+    item_sync_mode="$sync_mode"
+    if [ "$item_name" = "settings.json" ]; then
+      item_sync_mode="copy"
+    fi
+
+    install_shared_item "$item_sync_mode" "$source_dir" "$target_dir" "$item_name"
+  done
+
+  # State items are always symlinked. A copied transcript tree diverges the
+  # moment either profile runs, which is the opposite of what inheriting means.
+  for item_name in ${state_items+"${state_items[@]}"}; do
+    install_shared_item symlink "$source_dir" "$target_dir" "$item_name" true
+  done
+
+  if [ -f "$target_dir/token.json" ]; then
+    printf '\nKept the token already in this profile: %s\n' \
+      "$(describe_token_file "$target_dir/token.json")"
+    choose_token_wiring "$target_dir"
+    secure_profile_files "$target_dir"
+  else
+    printf '\nThis profile holds no token.json yet.\n'
+    printf 'Run auth mode to add this machine, or copy in a token.json from another machine.\n'
+  fi
+}
+
+[ -t 0 ] || fail "run this script from an interactive terminal"
+
+printf 'Claude Code profile setup\n\n'
+printf 'A profile folder holds a token (token.json) and config.\n'
+printf 'The two modes are independent. You can run them in either order.\n\n'
+
+printf 'Choose a setup mode:\n'
+printf "  1) auth     Write this machine's Claude token into the profile.\n"
+printf '  2) config   Copy or link config into the profile. It never touches a token.\n'
+read -r -p "Mode [1]: " setup_mode_input
+setup_mode_input="${setup_mode_input:-1}"
+
+case "$setup_mode_input" in
+  1|auth) setup_mode="auth" ;;
+  2|config) setup_mode="config" ;;
+  *) fail "choose 1, 2, auth, or config" ;;
+esac
+
+read_target_directory
+
+if [ "$setup_mode" = "auth" ]; then
+  run_auth_mode "$target_dir"
+else
+  run_config_mode "$target_dir"
+fi
+
+printf '\nSetup complete.\n'
+printf 'Launch command:\n  CLAUDE_CONFIG_DIR=%q claude\n' "$target_dir"
+
+alias_name="${target_dir##*/}"
+while [ "${alias_name#.}" != "$alias_name" ]; do
+  alias_name="${alias_name#.}"
+done
+
+case "$alias_name" in
+  claude) alias_name="" ;;
+  claude-*) : ;;
+  *) alias_name="claude-$alias_name" ;;
+esac
+
+if [[ "$alias_name" =~ ^claude-[[:alnum:]][[:alnum:]_.-]*$ ]]; then
+  if ask_yes_no "Emit a launch function that checks expiry first, instead of an alias?" n; then
+    check_path="$(printf '%q' "$script_dir/claude-profile-check")"
+    target_path="$(printf '%q' "$target_dir")"
+    snippet_body="$(printf '%s() {\n  %s --gate %s >/dev/null || return 1\n  CLAUDE_CONFIG_DIR=%s claude "$@"\n}' \
+      "$alias_name" "$check_path" "$target_path" "$target_path")"
+    printf 'Optional shell function (checks expiry, then launches):\n%s\n' "$snippet_body"
+  else
+    snippet_body="alias $alias_name='CLAUDE_CONFIG_DIR=$target_dir claude'"
+    printf 'Optional shell alias:\n  %s\n' "$snippet_body"
+  fi
+  install_shell_snippet "claude-profile $alias_name" "$snippet_body"
+fi

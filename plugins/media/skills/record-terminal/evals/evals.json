@@ -1,0 +1,31 @@
+{
+  "skill_name": "record-terminal",
+  "files_note": "Paths are relative to this skill's folder. The recordings in evals/files are small made-up sessions.",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "I just recorded a terminal demo with asciinema and saved it to evals/files/test-demo.cast. Can you convert it to a GIF using the quick preset? I want to share it in a Slack message.",
+      "expected_output": "A GIF file at evals/files/test-demo.gif created with agg using quick preset settings (small file, reasonable quality)",
+      "files": [
+        "evals/files/test-demo.cast"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "I have a terminal recording at evals/files/install-demo.cast that I need to turn into an MP4 for a presentation. Make it high quality and add a caption that says 'Step 1: Installation' for the first 3 seconds.",
+      "expected_output": "An MP4 file at evals/files/install-demo.mp4 with high quality encoding and a text overlay caption for the first 3 seconds",
+      "files": [
+        "evals/files/install-demo.cast"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "I recorded two terminal sessions — the left side shows the before state (evals/files/before.cast) and the right side shows the after state (evals/files/after.cast). Can you make a split-screen comparison GIF?",
+      "expected_output": "A side-by-side GIF at evals/files/split-comparison.gif combining both recordings with a border between them",
+      "files": [
+        "evals/files/before.cast",
+        "evals/files/after.cast"
+      ]
+    }
+  ]
+}

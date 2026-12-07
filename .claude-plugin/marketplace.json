@@ -1,0 +1,115 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "kesi",
+  "version": "1.0.0",
+  "description": "Personal runtime-agnostic agent skills, grouped by what they need.",
+  "owner": {
+    "name": "Hoss",
+    "email": "906057+CJHwong@users.noreply.github.com"
+  },
+  "plugins": [
+    {
+      "name": "kit",
+      "description": "Everyday skills: work status, session handoff, and inbox triage.",
+      "source": "./plugins/kit",
+      "version": "0.1.0",
+      "category": "productivity",
+      "tags": [
+        "status",
+        "handoff",
+        "session",
+        "triage"
+      ]
+    },
+    {
+      "name": "distill",
+      "description": "Pipeline that distills insights from any URL data source (browser history, bookmark exports, CSV/URL dumps) into a tagged Obsidian knowledge base.",
+      "source": "./plugins/distill",
+      "version": "0.1.0",
+      "category": "productivity",
+      "tags": [
+        "obsidian",
+        "bookmarks",
+        "browser-history",
+        "research"
+      ]
+    },
+    {
+      "name": "agent-homes",
+      "description": "Claude Code and Codex homes: isolated profiles, session sync, and project cleanup.",
+      "source": "./plugins/agent-homes",
+      "version": "0.1.0",
+      "category": "development",
+      "tags": [
+        "profile",
+        "codex",
+        "claude",
+        "sessions"
+      ]
+    },
+    {
+      "name": "agents",
+      "description": "Agent teams for multi-angle research and ticket implementation, and technical claim review.",
+      "source": "./plugins/agents",
+      "version": "0.1.0",
+      "category": "development",
+      "tags": [
+        "agents",
+        "team",
+        "research",
+        "implement",
+        "review"
+      ]
+    },
+    {
+      "name": "browser",
+      "description": "Reuse of logged-in browser sessions in headless automation.",
+      "source": "./plugins/browser",
+      "version": "0.1.0",
+      "category": "productivity",
+      "tags": [
+        "browser",
+        "playwright",
+        "auth"
+      ]
+    },
+    {
+      "name": "media",
+      "description": "Recordings: transcription, frame audit, and terminal demos.",
+      "source": "./plugins/media",
+      "version": "0.1.0",
+      "category": "productivity",
+      "tags": [
+        "recording",
+        "transcription",
+        "terminal",
+        "demo"
+      ]
+    },
+    {
+      "name": "devices",
+      "description": "Device setup: Syncthing folder repair and the Keychron Nape Pro trackball.",
+      "source": "./plugins/devices",
+      "version": "0.1.0",
+      "category": "development",
+      "tags": [
+        "syncthing",
+        "nape",
+        "keychron"
+      ]
+    },
+    {
+      "name": "hardware",
+      "description": "Make ML inference fast and lean on specific hardware. Today: NVIDIA GB10 (DGX Spark).",
+      "source": "./plugins/hardware",
+      "version": "0.1.0",
+      "category": "development",
+      "tags": [
+        "gb10",
+        "dgx-spark",
+        "cuda",
+        "inference"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,490 @@
+---
+name: manage-claude-profile
+description: "Manage isolated Claude Code profiles, accounts, sessions, and login or token issues."
+---
+
+# Claude Code profile folders
+
+## Start here
+
+Ask before you explain. Two questions put the user on one rung of the ladder
+below, and the rung carries the mechanics. The user does not need the mechanics
+to answer.
+
+**Q1. Whose Claude account should this profile run on?**
+
+- The user's own account. Go to Q2a.
+- Somebody else's account. Go to Q2b.
+
+**Q2a. Does the profile need to keep working past today?**
+
+- Yes. The user runs `/login` inside the profile. That is rung 3, and it is the
+  durable answer for a second profile of your own. Config mode sets the folder
+  up first.
+- No. Auth mode of the sync script copies this machine's token in. It stops
+  working when that token expires, usually within 8 hours.
+
+**Q2b. Can the account owner spend two minutes clicking a link right now?**
+
+- Yes. Rung 3, the login handover. The most durable option, and it asks nothing
+  of them afterwards.
+- No, and they still use that account on their own computer. Rung 1, carry
+  their token as handed over. Say the expiry out loud before anyone depends
+  on it.
+- No, and they have handed the account over for good. Rung 2, install the
+  credential into Claude Code's own store. Get the handover in writing first.
+
+**Q3. What should the profile see?**
+
+- **Everything the user has, including their session history.** Config mode,
+  scenario 2. One transcript tree and one prompt history across both profiles.
+  Right for a second profile of your own, on a second account.
+- **The user's config, with its own session history.** Config mode, scenario 1.
+  Shared skills and settings, separate transcripts. Right when the two profiles
+  should not see each other's work.
+- **A clean one**, for a demo, a recording, or a test. Skip config mode. An
+  empty folder is the clean profile.
+
+Never offer scenario 2 for a profile that belongs to somebody else. It shares
+the user's transcripts, which is a disclosure, not a convenience.
+
+State the chosen rung, the chosen scenario, and their one real cost each in a
+sentence. Then set it up.
+
+### Handing over a script command
+
+Both scripts need a terminal, so the user runs them without you. Decide every
+prompt first and print an answer sheet next to the command:
+
+```
+Run this, and answer three prompts:
+
+  /path/to/claude-profile-sync
+
+  Profile folder:  ~/profiles/intern
+  Mode:            2
+  Scenario:        1
+  Private items:   no
+
+Then launch it with:
+
+  CLAUDE_CONFIG_DIR=~/profiles/intern claude
+```
+
+The user types answers, not decisions. That includes the settings versus
+keychain prompt, which rotates a credential and belongs to whoever understands
+the consequence.
+
+A profile is a directory passed to Claude Code as `CLAUDE_CONFIG_DIR`. It holds
+two independent things:
+
+- **A credential.** Either `token.json` plus an `ANTHROPIC_AUTH_TOKEN` line in
+  `settings.json`, or a Keychain entry that Claude Code manages on its own.
+- **Config.** `CLAUDE.md`, `settings.json`, `agents`, `skills`, `commands`, and
+  whatever else the user lists.
+
+Keeping these two separate is the whole point. Config can be shared freely.
+A credential belongs to exactly one person, and mixing the two is how someone
+ends up unknowingly running on a colleague's subscription.
+
+## Choosing how a profile authenticates
+
+Three options, ordered by how much they ask of the account owner. Start at the
+top and only move down when the option above does not hold. Each step buys more
+durability and costs more coordination.
+
+### 1. Carry their token, as handed over
+
+They give you a folder with `token.json`, you run config mode against it, done.
+Nothing is asked of them again.
+
+What it costs: the access token dies within hours, the credential has a hard
+ceiling ~28 days from *their* login, and the banner reads "API Usage Billing"
+rather than their plan, because Claude Code reads the plan from its own
+credential store and a carried file is not in it. Refreshing is possible but
+rotates the token and can log them out, so it needs their agreement.
+
+This is the right default when the handover is short-lived, or when they are
+still using that account themselves and must not be disturbed.
+
+### 2. Install their credential into Claude Code's own store
+
+```
+claude-profile-refresh <profile-dir> --install-keychain
+```
+
+This writes the credential under the service name Claude Code derives for that
+config directory, so the CLI treats it as its own: the banner shows the real
+plan, and it refreshes on its own schedule with no token juggling and no expiry
+to manage.
+
+What it costs: the CLI's first automatic refresh rotates the token, and any copy
+the owner still holds elsewhere stops working without warning. Only reach for
+this when they have genuinely handed the account over and are not using it on
+their own machine. Get that in writing, not assumed. The command confirms before
+acting and prints the exact `security delete-generic-password` line to undo it.
+
+Pick this rung yourself and put the mode number on the answer sheet. The prompt
+asks whoever sits at the keyboard, and the cost lands on the account owner.
+
+### 3. Have them log in, by passing a URL back and forth
+
+The most durable option and the last one to reach for, because it needs them
+available for a couple of minutes.
+
+1. Run the profile: `CLAUDE_CONFIG_DIR=<profile-dir> claude`, then `/login`
+2. Choose the manual option, the one that shows a URL instead of opening a browser
+3. Send them the URL
+4. They open it, authenticate as themselves, and copy the code it gives them
+5. They send the code back, you paste it in
+
+No password is ever shared. The credential is minted on your machine, bound to
+that config directory, and Claude Code renews it indefinitely. The account record
+it writes also makes the banner show their real plan.
+
+One step that is easy to miss: if the profile already carried a token, remove the
+`env.ANTHROPIC_AUTH_TOKEN` line from its `settings.json` afterwards. A static
+token in the environment shadows the freshly minted credential, so leaving it
+there means the login bought you nothing. Delete `token.json` too, since nothing
+reads it once Claude Code owns the credential.
+
+### A note on sharing accounts
+
+Sharing one account between people is usually against the provider's terms. Say
+so once if it comes up, then do what the user asks. It is their arrangement.
+
+## The scripts
+
+They live in `scripts/` next to this file. The sync and refresh scripts are
+interactive and refuse to run without a terminal, so hand the user the command
+instead of trying to drive them from a non-interactive context.
+`claude-profile-check` is read-only and safe to run directly.
+
+### scripts/claude-profile-sync
+
+Sets up a profile folder. Two modes, independent, either order, or on their own.
+
+| Mode | What it does | Takes a token from this machine? |
+|---|---|---|
+| `1` auth | Writes this machine's credential into the profile as `token.json` | Yes |
+| `2` config | Carries config items in by symlink or copy | Never |
+
+#### The two scenarios
+
+Config mode asks what the profile inherits before it asks how to carry it.
+
+| Scenario | Carries | Session history |
+|---|---|---|
+| `1` config only | `CLAUDE.md`, `settings.json`, `agents`, `skills`, and the rest of the config list | The profile keeps its own |
+| `2` everything | the same config, plus the session-state items | Shared with the source |
+
+Scenario 2 adds `projects`, `history.jsonl`, `sessions`, `session-env`, `tasks`,
+`teams`, `shell-snapshots`, `paste-cache`, `file-history` and `cache`. They are
+always symlinked, never copied, whatever the symlink-or-copy answer was. A
+copied transcript tree diverges the moment either profile runs, which is the
+opposite of inheriting.
+
+Two consequences to say out loud before choosing it:
+
+- The resume picker in the new profile lists every project the source has ever
+  seen, which in a long-lived config directory can be thousands of entries.
+- Per-project memory lives inside the transcript tree, at
+  `projects/<slug>/memory/`. Sharing `projects` shares that memory too.
+
+**Some items can never be inherited**, whichever scenario runs. They are
+per-account rather than per-profile, so linking one merges two identities:
+
+| Item | Why |
+|---|---|
+| `token.json` | the credential itself |
+| `.claude.json` | carries `oauthAccount`, and is rewritten every turn, so two writers race |
+| `backups` | holds nothing but `.claude.json` snapshots, and inherits that constraint. A restore could install the wrong account's config. |
+| `_statusline` | holds rate-limit counters, which are per account |
+
+Neither list carries them, and neither should any personal list.
+
+When the target profile already has session state of its own, the script keeps
+it and reports `kept:` rather than linking over it. Merging an existing profile
+is a manual job, because prompt history has to be merged on timestamp rather
+than replaced. See `references/inherit-existing.md`.
+
+**Mode 1 picks the default profile's credential**, the one Claude Code stores
+under the bare service name `Claude Code-credentials`. Every other Keychain entry
+belongs to a different profile, and possibly to a different person, so choosing
+by recency would quietly clone whoever authenticated last. If there is no default
+credential it falls back to the newest entry and says so:
+
+```
+warning: no credential for the default config directory.
+Using <entry>, which belongs to another profile. Check whose it is
+before you use the result.
+```
+
+Mode 1 also states its own cost, because the profile it produces is short-lived:
+nothing renews a copied credential, so it stops working when the token expires
+and the banner reads "API Usage Billing" instead of the plan. For a second
+profile that keeps working, a `/login` inside it is the durable answer.
+
+**Mode 2 never reads the Keychain**, which is what makes it safe against a folder
+somebody handed over. It preserves their `token.json` byte for byte.
+
+When the profile already holds a token, mode 2 asks how Claude Code should use
+it, because the two answers have very different consequences:
+
+| Choice | Renews itself | Banner | Effect on other copies |
+|---|---|---|---|
+| `1` settings | No, dies at expiry | API Usage Billing | None. The owner is undisturbed. |
+| `2` keychain | Yes, Claude Code owns it | the real plan | The first renewal rotates the token and every other copy stops working, including the owner's. |
+
+Choosing `keychain` also strips `ANTHROPIC_AUTH_TOKEN` from `settings.json`,
+since an environment token shadows the stored credential and would defeat the
+install. The prompt prints the exact `security delete-generic-password` line to
+undo it, and explains what happens when a credential is shared across two
+machines. Do not pick it for an account somebody is still using elsewhere.
+Answer this prompt for the user from Q2b, rather than leaving them to read the
+consequences at the prompt.
+
+Two smaller behaviours worth knowing:
+
+- If the source `settings.json` or `settings.local.json` contains auth-related
+  configuration, mode 2 warns and asks before carrying it, so a credential does
+  not travel inside a config file.
+- If a config item already exists in the target as a real directory, it is kept
+  rather than replaced, and reported as `kept: <name> (delete the directory to
+  refresh it)`. Replacing it silently could destroy work that is not in the
+  source.
+
+Config items come from a list, not from the script. Resolution order:
+
+1. `CLAUDE_PROFILE_SHARED_ITEMS`, if set, pointing at a file
+2. `$XDG_CONFIG_HOME/claude-profile/shared-items.txt`, default `~/.config/...`
+3. `scripts/shared-items.txt` bundled here
+
+Scenario 2 layers a second list on top of that one, resolved the same way
+through `CLAUDE_PROFILE_INHERITED_ITEMS`,
+`$XDG_CONFIG_HOME/claude-profile/inherited-items.txt`, and the bundled
+`scripts/inherited-items.txt`. Layering rather than replacing means a personal
+config list keeps working when the scenario changes.
+
+The list is one item per line with `#` comments. Items after a `[private]`
+marker are carried only when the user opts in at the prompt, which is where
+personal notes and memory directories belong. Tell users to put their own list
+at the `~/.config` path rather than editing the bundled file, so an update to
+this skill does not overwrite it.
+
+### scripts/claude-profile-refresh
+
+Renews the OAuth token a profile folder carries.
+
+```
+claude-profile-refresh <profile-dir> [--check] [--force] [--margin-hours N]
+                       [--allow-keychain-overlap]
+                       [--install-keychain [--force-install]]
+```
+
+- Default: refreshes only when less than `--margin-hours` remain, so it is cheap
+  to call on every launch.
+- `--check`: reports state and makes no network call. Exit `0` fresh,
+  `10` needs refresh, `11` unusable.
+- Writes the previous credential to `token.json.previous` before replacing it,
+  so a bad refresh is recoverable.
+- Puts the new credential where Claude Code actually reads that profile's from,
+  and says which place it chose. A profile wired to the Keychain gets its entry
+  updated. Any other profile gets the new access token in `settings.json`. Never
+  both, because an `ANTHROPIC_AUTH_TOKEN` overrides the Keychain entry and
+  nothing renews it, so writing one into a wired profile would silently undo the
+  wiring and drop the banner back to "API Usage Billing".
+- Warns before refreshing any profile whose credential is **not** in the local
+  Keychain, since that absence is the signal it belongs to someone else and
+  rotation will strand their copy. The warning prints before the network call,
+  and does not block, so a launch-time wrapper still runs unattended.
+
+It refuses by default when the same credential also sits in the Keychain, and
+names the entry it found. That guard matters: a refresh **does** rotate the
+refresh token, verified with two live refreshes, so the Keychain copy would die
+and force that account to log in again.
+
+`--allow-keychain-overlap` proceeds anyway, and then the script writes the
+refreshed credential back into that Keychain entry and reads it back to confirm.
+The entry holds the whole credential, so it is rewritten on every refresh, not
+only on the ones that rotate the refresh token.
+If the write-back fails it says so loudly, and `token.json.previous` still holds
+the superseded credential. Prefer letting Claude Code refresh its own entry;
+reach for the override when you want the profile and the Keychain resynced in
+one step.
+
+For a launch-time renewal, wrap the profile in a shell function rather than an
+alias:
+
+```sh
+claude-work() {
+  claude-profile-refresh ~/profiles/work >/dev/null &&
+  CLAUDE_CONFIG_DIR=~/profiles/work claude "$@"
+}
+```
+
+### scripts/claude-profile-check
+
+Read-only inventory across profiles. It reports the access expiry, the
+refresh-token hard expiry, the credential source, and duplicate credentials.
+
+```
+claude-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--quiet] [--json]
+```
+
+- Default margin: 1 hour.
+- Exit `0` usable, `10` expiring, `11` expired or missing.
+- A Keychain credential past its access expiry shows `renews`, because Claude Code renews it on use. A `token.json` or env token shows `expired`, because nothing renews it.
+- The credential id is a hash of the refresh token. Two profiles with the same id share one credential, and a refresh in one can log out the other.
+- No token and no email are printed.
+
+Auth mode runs the check after it writes a credential. The sync script then
+offers a launch function instead of an alias:
+
+```sh
+claude-work() {
+  <this-skill-directory>/scripts/claude-profile-check --gate ~/profiles/work >/dev/null || return 1
+  CLAUDE_CONFIG_DIR=~/profiles/work claude "$@"
+}
+```
+
+Expiring credentials pass the gate. A Keychain credential renews on use. A
+carried `token.json` or env token does not, so it will stop at its expiry.
+
+Both modes also offer to add the alias or function to `~/.zshrc.local`, the
+machine-local file that `~/.zshrc` sources. A linked `~/.zshrc` belongs to
+a dotfiles repo, so it stays untouched. The script writes one managed block, backs up the file first, and refuses when the same
+name is defined outside the block.
+
+## Workflows
+
+**A second profile for yourself.** Run the sync script twice against the same
+folder, auth mode and config mode, in whichever order. Or run config mode alone
+and let the account owner log in. Choose scenario 2 in config mode when the two
+profiles are both yours and you want one transcript tree and one prompt history
+across them. Choose scenario 1 when the profiles should stay unaware of each
+other's work.
+
+**Making an existing profile inherit session state.** The sync script only
+carries state into a profile that has none, and reports `kept:` otherwise.
+Merging a profile that has already been used is manual, because prompt history
+merges on timestamp rather than being replaced. Follow
+`references/inherit-existing.md`.
+
+**Handing your config to someone else.** Run config mode into a folder for them.
+Do not run auth mode. Answer no to the private items prompt, and choose scenario
+1, since scenario 2 would hand them your transcripts. How they end up
+authenticated is the ladder above: their carried token is the quickest, a login
+is the most durable.
+
+**Receiving somebody's profile.** They give you a folder containing their
+`token.json`. Run config mode against it to add your tooling. Never run auth
+mode on it, which would overwrite their credential with yours and silently move
+their work onto your account. If the token has expired, run the refresh script.
+
+**A token that stopped working.** Run `claude-profile-refresh <dir> --check`
+first. An expired token with a `refreshToken` present renews. A missing
+`refreshToken` means the profile must be logged into again.
+
+## Carried profiles, and how long they last
+
+A carried profile is a folder somebody hands over with their `token.json` in it.
+It works, and it is the fallback when the owner cannot log in on this machine,
+but it behaves differently from a profile that was logged into, in two ways
+worth saying out loud before someone depends on it.
+
+**It stops working sooner than people expect.** Three ceilings apply and the
+shortest one wins:
+
+| Ceiling | Typical length | Set by |
+|---|---|---|
+| The access token, if never refreshed | up to 8h | when the token was minted |
+| The refresh-token hard expiry | ~28 days, a fixed date | when the **owner** logged in |
+| The owner refreshing on their own machine | hours | their normal usage |
+
+The third one usually decides. The owner's Claude Code refreshes whenever its
+access token ages out, and that rotation invalidates the carried copy. Someone
+who keeps working kills the token they handed over the same day. The 28-day
+figure holds only if they stop using that credential entirely, and it counts
+from their login, not from the handover, so a token minted three weeks ago is
+already nearly spent.
+
+Refreshing does not buy more time at the top end. The refresh-token expiry is
+fixed at login and a refresh does not move it, which was measured rather than
+assumed. See `references/mechanics.md`.
+
+**Refreshing it can log the owner out.** Their copy lives on their machine,
+where no check here can see it. A refresh rotates the token and supersedes
+theirs. `claude-profile-refresh` warns whenever a profile's credential is absent
+from the local Keychain, since that absence is the signal it belongs to someone
+else, but it cannot ask their permission. Get that before rotating a credential
+you did not create.
+
+Run `claude-profile-refresh <dir> --check` before relying on one. It reports the
+access token, the hard ceiling with its date, and whether the credential looks
+like somebody else's.
+
+Both ceilings go away once Claude Code owns the credential rather than reading it
+from a file, which is what options 2 and 3 above do. Neither is free: option 2
+rotates the owner's token, and option 3 needs a few minutes of their time. Weigh
+that against how long the profile has to keep working.
+
+## Who renews what
+
+Only Claude Code renews a credential, and only when it owns one. A token you
+hand it through the environment is yours to manage, and it will not touch it.
+
+| Profile is authenticated by | Renews itself? | Banner shows |
+|---|---|---|
+| `env.ANTHROPIC_AUTH_TOKEN` in settings.json | No | API Usage Billing |
+| A credential in Claude Code's own store | Yes | the real plan |
+
+The evidence for the first row is an outcome the CLI records as
+`oauth_401_skipped_user_env_token`: on a 401 it deliberately skips recovery when
+the token came from a user-supplied environment variable. The recovery paths it
+does have are `recovered_from_keychain` and `recovered_from_disk`.
+
+Renewal is triggered by use, not by a daemon. Nothing renews while the app is
+closed, so a profile can sit expired for days and then recover on next launch,
+provided it owns its credential.
+
+## One credential on two machines
+
+This is the failure people walk into, and it has no safe version. A renewal
+rotates the refresh token, which supersedes every other copy at that instant.
+
+| Setup | What happens |
+|---|---|
+| Both sides on env tokens | Neither renews. Both stop at expiry. |
+| One side owns the credential, the other does not | The owning side renews and rotates. The other is locked out at its next request. |
+| Both sides own the credential | They fight. Whichever renews second gets `invalid_grant` and is logged out. |
+
+The lock file that prevents double renewal, `.oauth_refresh.lock`, coordinates
+processes against one credential store. It has no reach to another machine, or
+to a second store on the same machine.
+
+So two people, or two profiles, cannot share one credential and both keep
+working. The only arrangement where every side renews independently is a
+separate login per profile. Everything else is a race with a loser.
+
+## Things that will bite you
+
+- **Nothing re-reads `settings.json` mid-session.** The token is loaded at
+  startup. A hook cannot renew the running session, and no amount of rewriting
+  the file will rescue a session that outlives its token. Refresh at launch.
+- **`apiKeyHelper` does not work with an OAuth token.** A helper printing a
+  valid `sk-ant-oat01-` token makes the CLI hang with no output. This was
+  verified against the real binary. Use the static `ANTHROPIC_AUTH_TOKEN` line
+  the sync script writes.
+- **A carried token is short-lived**, typically around 8 hours. Say this out
+  loud when setting one up so the expiry is not a surprise later.
+- **`token.json` and `settings.json` hold a live credential.** Both are written
+  `600`. Never print their contents, never paste them into a message, and never
+  commit a profile folder to a repository.
+- **`settings.json` is always a local copy, never a symlink**, because the auth
+  line is written into it. Symlinking it would write a credential into the
+  source config directory.
+
+`references/mechanics.md` has the underlying details, including the OAuth
+endpoint, the Keychain naming rule, and how each claim was verified. Read it
+when debugging something the above does not explain.

@@ -1,0 +1,18 @@
+{
+  "name": "kit",
+  "version": "0.1.0",
+  "description": "Everyday skills: work status, session handoff, and inbox triage.",
+  "author": {
+    "name": "Hoss"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "kit",
+    "shortDescription": "Everyday skills.",
+    "longDescription": "Everyday skills: work status, session handoff, and inbox triage.",
+    "developerName": "Hoss",
+    "category": "Productivity",
+    "capabilities": [],
+    "defaultPrompt": "Help me use the kit skills."
+  }
+}

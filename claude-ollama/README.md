@@ -6,7 +6,8 @@ plugins and personal instructions do not follow it.
 
 ## What is included
 
-- A minimal `settings.json` with `kit` and `distill` from the kesi marketplace.
+- A minimal `settings.json` with `kit` and `distill` from the kesi marketplace, and
+  `frontend-design` and `skill-creator` from the built-in Anthropic directory.
 - A full, shareable `CLAUDE.md` with the working rules.
 - The `/resume-session` command, which runs `kit:resume-session`.
 - A status line with the model, context, cost, time and git branch.
@@ -67,7 +68,7 @@ work too.
 ## Customize
 
 - `CLAUDE.md`: fork it or edit the linked copy.
-- `plugins/plugins.txt`: add plugins from the kesi marketplace.
+- `plugins/plugins.txt`: add plugins from any marketplace the profile knows.
 - `plugins/marketplaces.txt`: add another marketplace.
 
 ## Update and publish

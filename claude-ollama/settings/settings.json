@@ -14,7 +14,9 @@
   },
   "enabledPlugins": {
     "distill@kesi": true,
-    "kit@kesi": true
+    "kit@kesi": true,
+    "frontend-design@anthropic-plugin-directory": true,
+    "skill-creator@anthropic-plugin-directory": true
   },
   "statusLine": {
     "type": "command",

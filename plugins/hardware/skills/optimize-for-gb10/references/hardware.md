@@ -44,11 +44,13 @@ Use these as the roof for a bound calculation, not the specification. Measured w
 
 | Test | Result | Kernel | Conditions |
 |---|---:|---|---|
-| Copy 4 GiB (read plus write) | 226 to 228 GB/s | | 2026-12-04 and 2026-12-05, torch 2.15.0+cu132 |
-| Read 4 GiB (fp32 sum) | 238 to 243 GB/s | | same |
+| Copy 4 GiB (read plus write) | 226 to 228 GB/s; 225.7 on 2026-12-07 | | 2026-12-04, 2026-12-05 and 2026-12-07, torch 2.15.0+cu132 |
+| Read 4 GiB (fp32 sum) | 238 to 243 GB/s; 243.2 on 2026-12-07 | | same |
 | bf16 GEMM 8192³ | 93 to 96 TFLOP/s | `nvjet_sm121_tst_mma_*` (cuBLAS, native SM121) | same |
 | bf16 GEMM 4096 x 12288 x 3072 | 96 to 100 TFLOP/s | `nvjet_sm121_*` | same |
 | bf16 GEMM sustained 32 to 45 s | 95 to 100 TFLOP/s, clock 2249 to 2346 MHz, 66 to 95 W, up to 71 °C, no throttle | `nvjet_sm121_*` | same |
+| bf16 GEMM 8192³ sustained 60 s (the load health check in `diagnosis.md`) | 95.1 to 96.6 TFLOP/s per 5 s, clock 2151 to 2294 MHz, 89 to 95 W, 51 to 83 °C, utilization 96%, no throttle reason | `nvjet_sm121_*` | 2026-12-07, torch 2.15.0+cu132 |
+| The `diagnosis.md` health-check snippet, 60 s | 93.6 to 94.8 TFLOP/s per 5 s, clock 2112 to 2236 MHz under load, 88 to 97 W, up to 85 °C, no throttle reason | `nvjet_sm121_*` | 2026-12-07, torch 2.15.0+cu132 |
 | FP8 tensorwise `_scaled_mm`, operands already FP8, 8192³ | 198 to 210 TFLOP/s | | same |
 | NVFP4 W4A4 kernel alone, 8192³ | about 300 TFLOP/s | `cutlass3x_sm120_bstensorop_..._ue4m3xe2m1` | 2026-12-04, torchao 0.18 |
 | NVFP4 W4A4 linear with activation quantization, 8192³ | 161 to 163 TFLOP/s | same plus separate activation kernels | 2026-12-04 and 2026-12-05 |

@@ -39,7 +39,7 @@ A GB10 is usually shared by several projects and has one GPU. Unsafe measurement
 
 Follow this order. Each step decides whether the next one is worth doing.
 
-1. **Health.** Record the GPU clock, temperature, power, throttle reasons, other GPU jobs and `MemAvailable`. A slow run on an unhealthy or busy machine says nothing about the code. See `references/diagnosis.md`.
+1. **Health.** Record the GPU clock, temperature, power, throttle reasons, other GPU jobs and `MemAvailable`. Read the clock and power under load with the load health check, not at idle. A slow run on an unhealthy or busy machine says nothing about the code. See `references/diagnosis.md`.
 2. **Environment per worker.** Record torch, CUDA, cuBLAS, cuDNN, Triton and the `arch_list` in the interpreter that actually runs the model. A child process that pins an older torch also pins the cuBLAS, cuDNN and CUPTI bundled in that wheel. Several measured faults live there.
 3. **End to end.** Time the real request on the product path. Separate cold process, model load, first compile, and warm runs. Count the realized output (tokens, frames, audio seconds).
 4. **Stages.** Find the stage that takes most of the time: load, encode, denoise or decode, VAE or codec, export.

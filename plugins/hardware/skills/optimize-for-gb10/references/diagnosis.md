@@ -32,6 +32,47 @@ nvcc --version; nsys --version; ncu --version
 
 `nvidia-smi`'s CUDA version is the driver's supported level, not the toolkit or the runtime in the wheel. Check which fields `nvidia-smi --help-query-gpu` supports on the installed driver. An unsupported field is not a failure; record it as unavailable.
 
+## Load health check
+
+Idle readings say little: the clock idles near 208 MHz. Read the GPU under a known load before you time anything, and again when a run is slower than its record.
+
+1. Confirm that no other GPU job runs (see the safety rules in `SKILL.md`).
+2. Run a sustained bf16 GEMM for 60 s and sample the GPU once a second:
+
+```sh
+nvidia-smi --query-gpu=timestamp,clocks.sm,power.draw,utilization.gpu,clocks_event_reasons.active,temperature.gpu --format=csv -l 1 > health.csv &
+SAMPLER=$!
+python - <<'PY'
+import time, torch
+a = torch.randn(8192, 8192, device="cuda", dtype=torch.bfloat16)
+b = torch.randn(8192, 8192, device="cuda", dtype=torch.bfloat16)
+for _ in range(5): a @ b
+torch.cuda.synchronize()
+end = time.time() + 60
+while time.time() < end:
+    start, n = time.time(), 0
+    while time.time() - start < 5:
+        a @ b; n += 1
+        if n % 20 == 0:
+            torch.cuda.synchronize()  # keep the queue short, so each line covers about 5 s
+    torch.cuda.synchronize()
+    print(f"{2 * 8192**3 * n / (time.time() - start) / 1e12:.1f} TFLOP/s")
+PY
+kill $SAMPLER
+```
+
+3. Compare with the healthy band, measured on one DGX Spark (2026-12-04 to 2026-12-07, torch 2.15.0+cu132): 93 to 100 TFLOP/s (this snippet read 93.6 to 94.8 on 2026-12-07), SM clock 2112 to 2346 MHz (2249 to 2346 on 2026-12-04 and 2026-12-05, 2112 to 2307 on 2026-12-07), 66 to 97 W, no throttle reason (`0x0`), up to 85 °C after 60 s.
+
+| Reading | Meaning |
+|---|---|
+| Inside the band | The GPU is healthy. A slow run is the code or the stack. |
+| A throttle reason is set (thermal, power cap) | Cooling or power. Read the reason bits, check airflow, and tell the owner. |
+| Clock near 600 MHz, utilization near 100%, power near 14 W, no throttle reason | The power-delivery fault below. |
+
+**The power-delivery fault (externally reported).** Owners report a GB10 that runs at about 591 to 611 MHz with about 98% utilization and about 14 W, with no throttle reason, so every job takes 1.8 to 2x longer. A reboot does not clear it. A cold power cycle does: shut down, remove the power cable, wait, and start again. Sources: the XDA article "Why your DGX Spark cluster runs at half speed" (https://www.xda-developers.com/why-your-dgx-spark-cluster-runs-at-half-speed-and-the-5-minute-fix/) and an NVIDIA developer forum thread on DGX Spark performance degradation and GPU power draw (`sources.md`). Not reproduced on the records machine, which read healthy on 2026-12-07.
+
+If you see the fault, stop the measurement and tell the machine's owner. The cold power cycle is the owner's action, not yours: do not change clocks, power limits or firmware.
+
 ## Measure memory correctly (measured, 2026-12-04 to 2026-12-06)
 
 1. `nvidia-smi` shows total memory use as `N/A`. This is expected: there is no dedicated GPU memory. Per-process GPU memory is still listed.
@@ -49,7 +90,7 @@ nvcc --version; nsys --version; ncu --version
 | Nsight Systems 2025.3.2 | Works | Timeline, kernel names and shares, CPU gaps, launch counts. The first pass. |
 | Nsight Compute 2025.3.1 | Names the chip GB20B. A user without counter permission gets `ERR_NVGPUCTRPERM`. | Check `ncu --query-metrics` before you plan on SM, memory, occupancy or stall metrics. Do not change the permission yourself. |
 | `torch.profiler` with torch 2.7.1+cu128 | CUPTI reports `CUPTI_ERROR_INVALID_DEVICE`; no CUDA kernels are recorded (2026-12-06). | Use `nsys` with `torch.autograd.profiler.emit_nvtx()` in that environment. |
-| `torch.profiler` with a newer stack (for example torch 2.15.0+cu132) | Not measured. Expected to record kernels; check that the trace has CUDA kernels before you rely on it. | `record_shapes=True` finds the layer behind an odd kernel. |
+| `torch.profiler` with torch 2.15.0+cu132 | Records CUDA kernels (2026-12-07). Check that a trace has CUDA kernels before you rely on it on another stack. | `record_shapes=True` finds the layer behind an odd kernel. |
 
 Example captures. Replace the workload and the filter.
 

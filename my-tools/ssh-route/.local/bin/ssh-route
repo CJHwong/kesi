@@ -5,25 +5,33 @@ Usage: ssh-route <host> <port> [route ...]
 
 The direct LAN route always goes first. Then the listed routes, in order:
   tailcat:<alias>     mosh-tailcat proxy: the alias's shared tailcat forwarder
+                      (it reaches the host's port 22 only)
   jump:<ssh_alias>    ssh -W through another configured host
   relay:<ssh_alias>   resolve the .local name over mDNS on that host, then nc
 
 Set it as a host's ProxyCommand. See examples/ssh_config in this package.
 
 A ProxyCommand cannot fall back after it hands bytes to ssh. So each route
-runs until the target sends its SSH banner, and only then does ssh get the
-stream. That checks the whole path, not only the first hop.
+runs until the target sends its SSH identification line, and only then does
+ssh get the stream, every byte read so far included. That checks the whole
+path, not only the first hop. It does not prove who the server is: ssh still
+checks the host key.
 
 Off the LAN a .local name takes seconds to fail. So the direct route gets a
 head start to resolve the name, not a whole turn: if the name is still
 unresolved after it, the next route starts too, and the first banner wins
 (Happy Eyeballs, RFC 8305). A name that resolves keeps the turn, because a
 LAN banner can take 0.25s. Any later route starts when nothing else runs.
+The whole attempt ends after OVERALL_TIMEOUT seconds.
 """
 import base64
+import contextlib
 import os
 import queue
+import re
 import select
+import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -32,73 +40,211 @@ import time
 
 # tailcat: a cold forwarder takes about 2s before the banner.
 BANNER_TIMEOUT = {"direct": 3, "tailcat": 10, "jump": 15, "relay": 10}
+# Longer than the routes in turn usually need, so it only ends a hang.
+OVERALL_TIMEOUT = 45
 # A .local name resolves on the LAN in about 0.01s. Past this, the next route starts too.
 DIRECT_HEAD_START = 0.25
+DIRECT_RESOLVE_TIMEOUT = 2
 # What the direct route reports once its name resolves: it keeps its turn.
 RESOLVED = "resolved"
+# A losing route gets this long to exit after SIGTERM, then SIGKILL.
+STOP_GRACE = 1.0
 # Set for the ssh-route that runs inside a jump. Relaying to the jump host
 # only to hop onward is never faster than the caller's own relay route.
 IN_JUMP_ENV = "SSH_ROUTE_IN_JUMP"
+# The hosts that the ssh-route processes above this one are routing to. A
+# host that is already in it would make an endless chain of jumps.
+CHAIN_ENV = "SSH_ROUTE_CHAIN"
+MAX_CHAIN = 4
 MOSH_TAILCAT = os.path.expanduser("~/.local/bin/mosh-tailcat")
+ROUTE_KINDS = ("tailcat", "jump", "relay")
+# An ssh alias, or a host name or address. Never a leading "-": ssh and nc
+# would read it as an option.
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@%:\[\]-]*\Z")
+# RFC 4253, 4.2: the identification line is at most 255 bytes, CR LF
+# included. The server may send other lines first.
+MAX_IDENTIFICATION = 255
+MAX_PREAMBLE_LINE = 1024
+MAX_PREAMBLE = 8192
+# Bytes waiting in each direction of the pump. A full buffer stops reading
+# its source, so a slow reader slows the writer instead of filling memory.
+PUMP_BUFFER = 256 * 1024
 
-# Runs on the relay host, which cannot resolve .local names itself.
+# Runs on the relay host, which cannot resolve .local names itself. It must
+# run on any python3 there, so it uses nothing newer than Python 3.6.
 MDNS_RESOLVER = r'''
-import os, socket, struct, sys, time
-name, port = sys.argv[1].rstrip("."), sys.argv[2]
+import os, socket, struct, sys, threading, time
+
 def encode_name(text):
     return b"".join(bytes([len(p)]) + p.encode() for p in text.split(".")) + b"\0"
-def skip_name(packet, offset):
-    while packet[offset]:
-        if packet[offset] >= 0xC0:
-            return offset + 2
-        offset += packet[offset] + 1
-    return offset + 1
-def find_a_record(packet):
-    questions, answers = struct.unpack(">HH", packet[4:8])
-    offset = 12
-    for _ in range(questions):
-        offset = skip_name(packet, offset) + 4
-    for _ in range(answers):
-        offset = skip_name(packet, offset)
-        rtype, _, _, length = struct.unpack(">HHIH", packet[offset:offset + 10])
-        offset += 10
-        if rtype == 1 and length == 4:
-            return socket.inet_ntoa(packet[offset:offset + 4])
+
+def read_name(packet, offset):
+    """(labels in lower case, offset after the name). Raise ValueError on a bad name."""
+    labels, end, jumps, size = [], None, 0, 0
+    while True:
+        if offset >= len(packet):
+            raise ValueError("name runs past the packet")
+        length = packet[offset]
+        if length >= 0xC0:
+            if offset + 1 >= len(packet):
+                raise ValueError("cut pointer")
+            if end is None:
+                end = offset + 2
+            offset = ((length & 0x3F) << 8) | packet[offset + 1]
+            jumps += 1
+            if jumps > 16:
+                raise ValueError("pointer loop")
+            continue
+        if length >= 0x40:
+            raise ValueError("bad label")
+        offset += 1
+        if length == 0:
+            return tuple(labels), offset if end is None else end
+        if offset + length > len(packet):
+            raise ValueError("label runs past the packet")
+        size += length + 1
+        if size > 255:
+            raise ValueError("name too long")
+        labels.append(packet[offset:offset + length].lower())
         offset += length
-    return None
-query = struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + encode_name(name) + struct.pack(">HH", 1, 0x8001)
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.settimeout(0.5)
-deadline = time.time() + 5
-address = None
-while address is None and time.time() < deadline:
-    sock.sendto(query, ("224.0.0.251", 5353))
+
+def parse_addresses(packet, name):
+    """The addresses that the answer gives for the name, IPv4 first. A damaged
+    packet gives the records before the damage."""
+    wanted = tuple(label.lower().encode() for label in name.rstrip(".").split("."))
+    found = []
     try:
-        packet, _ = sock.recvfrom(9000)
-    except socket.timeout:
-        continue
-    if encode_name(name).lower() in packet.lower():
-        address = find_a_record(packet)
-if address is None:
-    sys.stderr.write("ssh-route: no mDNS answer for %s on relay\n" % name)
-    sys.exit(1)
-os.execvp("nc", ["nc", address, port])
+        if len(packet) < 12:
+            return []
+        flags, questions = struct.unpack(">HH", packet[2:6])
+        records = sum(struct.unpack(">HHH", packet[6:12]))
+        if not flags & 0x8000:
+            return []  # a query from another host, not an answer
+        offset = 12
+        for _ in range(questions):
+            offset = read_name(packet, offset)[1] + 4
+        for _ in range(records):
+            owner, offset = read_name(packet, offset)
+            if offset + 10 > len(packet):
+                raise ValueError("cut record")
+            rtype, rclass, _, length = struct.unpack(">HHIH", packet[offset:offset + 10])
+            data = packet[offset + 10:offset + 10 + length]
+            offset += 10 + length
+            if len(data) != length:
+                raise ValueError("cut record data")
+            if owner != wanted or rclass & 0x7FFF != 1:
+                continue
+            if rtype == 1 and length == 4:
+                found.append((0, socket.inet_ntop(socket.AF_INET, data)))
+            elif rtype == 28 and length == 16 and not data.startswith(b"\xfe\x80"):
+                # A link-local address needs a scope that mDNS does not give.
+                found.append((1, socket.inet_ntop(socket.AF_INET6, data)))
+    except (ValueError, struct.error):
+        pass
+    return [address for _, address in sorted(found)]
+
+def resolve_with_system(name, timeout):
+    """The system resolver, which may know mDNS (nss-mdns, Avahi), or None."""
+    found = []
+    def lookup():
+        try:
+            found.append(socket.getaddrinfo(name, None, socket.AF_INET)[0][4][0])
+        except OSError:
+            pass
+    worker = threading.Thread(target=lookup)
+    worker.daemon = True
+    worker.start()
+    worker.join(timeout)
+    return found[0] if found else None
+
+def resolve_with_mdns(name, timeout):
+    """Ask the LAN for the name's A and AAAA records, with unicast answers."""
+    question = encode_name(name)
+    query = struct.pack(">6H", 0, 0, 2, 0, 0, 0) + question + struct.pack(">HH", 1, 0x8001) + \
+        question + struct.pack(">HH", 28, 0x8001)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sock.sendto(query, ("224.0.0.251", 5353))
+        resend = min(deadline, time.monotonic() + 0.5)
+        while time.monotonic() < resend:
+            sock.settimeout(max(resend - time.monotonic(), 0.01))
+            try:
+                packet = sock.recvfrom(9000)[0]
+            except socket.timeout:
+                break
+            addresses = parse_addresses(packet, name)
+            if addresses:
+                return addresses[0]
+    return None
+
+def main():
+    name, port = sys.argv[1].rstrip("."), sys.argv[2]
+    address = resolve_with_system(name, 1) or resolve_with_mdns(name, 5)
+    if address is None:
+        sys.stderr.write("ssh-route: no mDNS answer for %s on relay\n" % name)
+        sys.exit(1)
+    os.execvp("nc", ["nc", address, port])
+
+if __name__ == "__main__":
+    main()
 '''
+
+
+class RouteError(ValueError):
+    """The command line or the ssh config gives a route that cannot work."""
 
 
 def log(host, message):
     sys.stderr.write("ssh-route[%s]: %s\n" % (host.rstrip("."), message))
 
 
+def check_target(host, port):
+    if not NAME.match(host):
+        raise RouteError("'%s' is not a host name or address" % host)
+    if not (re.fullmatch("[0-9]{1,5}", port) and 0 < int(port) < 65536):
+        raise RouteError("'%s' is not a port" % port)
+
+
+def parse_routes(arguments, port, in_jump):
+    """[(kind, value)] for the direct route and each argument "<kind>:<value>"."""
+    routes = [("direct", None)]
+    for argument in arguments:
+        kind, _, value = argument.partition(":")
+        if kind not in ROUTE_KINDS:
+            raise RouteError("unknown route type '%s' in '%s'; use %s" % (kind, argument, ", ".join(ROUTE_KINDS)))
+        if not NAME.match(value):
+            raise RouteError("'%s' needs an ssh alias after the colon" % argument)
+        if kind == "tailcat" and port != "22":
+            raise RouteError("'%s' reaches port 22 only, not %s" % (argument, port))
+        if kind == "relay" and in_jump:
+            continue
+        routes.append((kind, value))
+    return routes
+
+
+def check_chain(host):
+    """The chain that a jump from here passes on. Raise RouteError on a cycle."""
+    chain = [name for name in os.environ.get(CHAIN_ENV, "").split(",") if name]
+    if host in chain:
+        raise RouteError("routing cycle: %s" % " -> ".join(chain + [host]))
+    if len(chain) >= MAX_CHAIN:
+        raise RouteError("more than %d jumps: %s" % (MAX_CHAIN, " -> ".join(chain + [host])))
+    return ",".join(chain + [host])
+
+
 def resolve_locally(host, timeout):
-    """getaddrinfo has no timeout, and a missing .local name can hang for seconds."""
+    """getaddrinfo has no timeout, and a missing .local name can hang for seconds.
+    IPv4 comes first: nc cannot use a link-local IPv6 address without its scope."""
     found = []
 
     def lookup():
         try:
-            found.append(socket.getaddrinfo(host.rstrip("."), None, socket.AF_INET)[0][4][0])
+            results = socket.getaddrinfo(host.rstrip("."), None, 0, socket.SOCK_STREAM)
         except OSError:
-            pass
+            return
+        results.sort(key=lambda result: result[0] != socket.AF_INET)
+        found.extend(result[4][0] for result in results)
 
     worker = threading.Thread(target=lookup, daemon=True)
     worker.start()
@@ -107,46 +253,101 @@ def resolve_locally(host, timeout):
 
 
 def build_command(kind, value, host, port):
+    """The argv that opens the route, or None when the direct name does not resolve."""
     if kind == "direct":
-        address = resolve_locally(host, 2)
+        address = resolve_locally(host, DIRECT_RESOLVE_TIMEOUT)
         return ["nc", address, port] if address else None
     if kind == "tailcat":
         return [MOSH_TAILCAT, "proxy", value]
     if kind == "jump":
-        return ["ssh", "-o", "ClearAllForwardings=yes", "-o", "RequestTTY=no",
-                "-W", "%s:%s" % (host, port), value]
+        # ssh -W reads "host:port", so an IPv6 address needs brackets.
+        target = "[%s]:%s" % (host, port) if ":" in host else "%s:%s" % (host, port)
+        return ["ssh", "-o", "ClearAllForwardings=yes", "-o", "RequestTTY=no", "-W", target, "--", value]
     if kind == "relay":
         encoded = base64.b64encode(MDNS_RESOLVER.encode()).decode()
-        remote = "python3 -c \"$(echo %s | base64 -d)\" %s %s" % (encoded, host, port)
-        return ["ssh", "-T", "-o", "ClearAllForwardings=yes", value, remote]
-    raise SystemExit("ssh-route: unknown route type '%s'" % kind)
+        # python3 decodes its own source: the base64 command spells its
+        # decode flag -D on macOS 12 and older, -d elsewhere.
+        remote = "python3 -c 'import base64; exec(base64.b64decode(\"%s\"))' %s %s" % (
+            encoded, shlex.quote(host), shlex.quote(port))
+        return ["ssh", "-T", "-o", "ClearAllForwardings=yes", "--", value, remote]
+    raise RouteError("unknown route type '%s'" % kind)
 
 
-def wait_for_banner(child, timeout):
-    """Return (first bytes, None) for an SSH banner, else (None, why it failed)."""
+def scan_identification(data):
+    """("ok", None) once data holds a full SSH-2.0 identification line,
+    ("more", None) while it may still come, or ("bad", why)."""
+    start = 0
+    while True:
+        newline = data.find(b"\n", start)
+        line = data[start:] if newline < 0 else data[start:newline + 1]
+        is_identification = line.startswith(b"SSH-")
+        limit = MAX_IDENTIFICATION if is_identification else MAX_PREAMBLE_LINE
+        if len(line) > limit:
+            return "bad", "a line longer than %d bytes" % limit
+        if newline < 0:
+            return "more", None
+        if is_identification:
+            if line.startswith(b"SSH-2.0-") or line.startswith(b"SSH-1.99-"):
+                return "ok", None
+            return "bad", "not SSH protocol 2"
+        start = newline + 1
+        if start > MAX_PREAMBLE:
+            return "bad", "more than %d bytes before an SSH banner" % MAX_PREAMBLE
+
+
+def wait_for_banner(fd, deadline, timeout):
+    """Return (every byte read, None) once an SSH identification arrives, else (None, why)."""
     received = b""
-    deadline = time.time() + timeout
-    while len(received) < 4:
-        remaining = deadline - time.time()
+    while True:
+        state, reason = scan_identification(received)
+        if state == "ok":
+            return received, None
+        if state == "bad":
+            return None, "answered, but %s" % reason
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, "no SSH banner in %ss" % timeout
-        ready, _, _ = select.select([child.stdout], [], [], remaining)
-        if not ready:
-            return None, "no SSH banner in %ss" % timeout
-        chunk = os.read(child.stdout.fileno(), 65536)
+        if not select.select([fd], [], [], remaining)[0]:
+            continue
+        chunk = os.read(fd, 65536)
         if not chunk:
             return None, "closed before an SSH banner"
         received += chunk
-    if not received.startswith(b"SSH-"):
-        return None, "answered, but not with an SSH banner"
-    return received, None
+
+
+def stop_children(children, grace=STOP_GRACE, close_pipes=True):
+    """SIGTERM each child, SIGKILL any still running after the grace, and reap all.
+    Without close_pipes, the thread that reads a child's pipe closes it."""
+    for child in children:
+        if child.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                child.terminate()
+    deadline = time.monotonic() + grace
+    for child in children:
+        try:
+            child.wait(max(deadline - time.monotonic(), 0))
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        if not close_pipes:
+            continue
+        for pipe in (child.stdin, child.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
 
 
 class Race:
-    """Routes that run at once. The first SSH banner wins, and the rest are killed."""
+    """Routes that run at once. The first SSH banner wins, and the rest are stopped.
 
-    def __init__(self, host, port):
-        self.host, self.port = host, port
+    Each attempt puts exactly one result on the queue, whatever happens:
+    ("won", kind, value, child, banner) or ("failed", kind, why).
+    """
+
+    def __init__(self, host, port, deadline, chain=""):
+        self.host = host
+        self.port = port
+        self.deadline = deadline
+        self.chain = chain
         self.results = queue.Queue()
         self.children = []
         self.lock = threading.Lock()
@@ -155,118 +356,177 @@ class Race:
     def start(self, kind, value):
         threading.Thread(target=self.attempt, args=(kind, value), daemon=True).start()
 
-    def report_failure(self, kind, reason):
-        # A loser fails after the winner took the session. Its line would land mid-session.
-        with self.lock:
-            if not self.decided:
-                log(self.host, "%s failed (%s)" % (kind, reason))
-        self.results.put(None)
-
     def attempt(self, kind, value):
+        try:
+            outcome = self.run_attempt(kind, value)
+        except Exception as error:  # any failure is a result, so race() never waits forever
+            outcome = ("failed", kind, "%s: %s" % (type(error).__name__, error))
+        self.results.put(outcome)
+
+    def run_attempt(self, kind, value):
         command = build_command(kind, value, self.host, self.port)
         if command is None:
-            self.report_failure(kind, "name does not resolve here")
-            return
+            return "failed", kind, "name does not resolve here"
         if kind == "direct":
             self.results.put(RESOLVED)
-        env = dict(os.environ, **{IN_JUMP_ENV: "1"}) if kind == "jump" else None
+        env = None
+        if kind == "jump":
+            env = dict(os.environ, **{IN_JUMP_ENV: "1", CHAIN_ENV: self.chain})
         with self.lock:
             if self.decided:
-                return
+                return "failed", kind, "another route won"
             child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
             self.children.append(child)
-        banner, reason = wait_for_banner(child, BANNER_TIMEOUT[kind])
-        if banner is None:
-            child.kill()
-            child.wait()
-            self.report_failure(kind, reason)
-            return
-        self.results.put((kind, value, child, banner))
+        timeout = BANNER_TIMEOUT[kind]
+        banner, reason = wait_for_banner(child.stdout.fileno(), min(time.monotonic() + timeout, self.deadline),
+                                         timeout)
+        with self.lock:
+            lost = self.decided
+        if banner is None or lost:
+            stop_children([child])
+            return "failed", kind, reason if banner is None else "another route won"
+        return "won", kind, value, child, banner
 
     def finish(self, winner):
+        """Start no more routes, and stop every child but the winner's in the background."""
         with self.lock:
             self.decided = True
             losers = [child for child in self.children if child is not winner]
-        for child in losers:
-            child.kill()
-            child.wait()
+        # A loser's attempt thread may still read its pipe. It sees EOF once
+        # the child exits, and closes the pipe itself.
+        threading.Thread(target=stop_children, args=(losers, STOP_GRACE, False), daemon=True).start()
+
+    def stop_all(self):
+        with self.lock:
+            self.decided = True
+            children = list(self.children)
+        stop_children(children)
 
 
-def race(routes, host, port):
+def race(contest, routes):
     """Return (kind, value, child, banner) for the first route that answers, or None."""
-    contest = Race(host, port)
     waiting = list(routes)
     contest.start(*waiting.pop(0))
     running = 1
     head_start = DIRECT_HEAD_START if routes[0][0] == "direct" else None
     while running:
+        remaining = contest.deadline - time.monotonic()
+        if remaining <= 0:
+            log(contest.host, "no route answered in time")
+            break
         try:
-            outcome = contest.results.get(timeout=head_start)
+            outcome = contest.results.get(timeout=remaining if head_start is None else min(head_start, remaining))
         except queue.Empty:
-            head_start = None
-            if waiting:
+            if head_start is not None and waiting:
                 contest.start(*waiting.pop(0))
                 running += 1
+            head_start = None
             continue
         if outcome == RESOLVED:
             head_start = None
             continue
-        if outcome is not None:
-            contest.finish(outcome[2])
-            return outcome
+        if outcome[0] == "won":
+            contest.finish(outcome[3])
+            return outcome[1:]
+        log(contest.host, "%s failed (%s)" % outcome[1:])
+        head_start = None  # the next route starts now, not on a stale timer
         running -= 1
         if not running and waiting:
             contest.start(*waiting.pop(0))
             running = 1
+    contest.finish(None)
     return None
 
 
-def forward_chunk(fd, child, sources):
-    chunk = os.read(fd, 65536)
-    if fd == child.stdout.fileno():
-        if chunk:
-            os.write(sys.stdout.fileno(), chunk)
-        else:
-            sources.remove(fd)
-        return
-    if not chunk:
-        sources.remove(fd)
-        child.stdin.close()
-        return
+def pump(child, banner, in_fd=0, out_fd=1):
+    """Copy bytes both ways until the route closes and its last byte reaches ssh.
+
+    Every fd is non-blocking, and each direction holds at most PUMP_BUFFER
+    bytes, so neither side can block the other. When ssh closes its side,
+    the route's input closes too, and its answers still come through.
+    """
+    to_child, from_child = child.stdin.fileno(), child.stdout.fileno()
+    fds = {in_fd, out_fd, to_child, from_child}
+    saved = {fd: os.get_blocking(fd) for fd in fds}
+    for fd in fds:
+        os.set_blocking(fd, False)
+    upstream, downstream = bytearray(), bytearray(banner)
+    ssh_open = child_open = True
     try:
-        child.stdin.write(chunk)
-        child.stdin.flush()
-    except BrokenPipeError:
-        # The route died. Its stdout hits EOF next, which ends the session.
-        sources.remove(fd)
+        while child_open or downstream:
+            readers = [fd for fd, wanted in ((in_fd, ssh_open and len(upstream) < PUMP_BUFFER),
+                                             (from_child, child_open and len(downstream) < PUMP_BUFFER)) if wanted]
+            writers = [fd for fd, wanted in ((to_child, bool(upstream) and not child.stdin.closed),
+                                             (out_fd, bool(downstream))) if wanted]
+            readable, writable, _ = select.select(readers, writers, [])
+            if in_fd in readable:
+                ssh_open = read_into(in_fd, upstream)
+            if from_child in readable:
+                child_open = read_into(from_child, downstream)
+            if to_child in writable and not write_from(to_child, upstream):
+                upstream.clear()  # the route died; its output ends next
+            if out_fd in writable and not write_from(out_fd, downstream):
+                return  # ssh is gone
+            if not ssh_open and not upstream and not child.stdin.closed:
+                child.stdin.close()
+    finally:
+        for fd, blocking in saved.items():
+            with contextlib.suppress(OSError):
+                os.set_blocking(fd, blocking)
 
 
-def pump(child, banner):
-    """Copy bytes both ways until the route closes."""
-    os.write(sys.stdout.fileno(), banner)
-    sources = [sys.stdin.fileno(), child.stdout.fileno()]
-    while child.stdout.fileno() in sources:
-        ready, _, _ = select.select(sources, [], [])
-        for fd in ready:
-            if fd in sources:
-                forward_chunk(fd, child, sources)
-    child.wait()
+def read_into(fd, buffer):
+    """Append what fd has to buffer. Return False at its end."""
+    try:
+        data = os.read(fd, 65536)
+    except BlockingIOError:
+        return True
+    except ConnectionResetError:
+        return False
+    buffer += data
+    return bool(data)
+
+
+def write_from(fd, buffer):
+    """Write what fd takes from the front of buffer. Return False if fd is closed."""
+    try:
+        del buffer[:os.write(fd, buffer)]
+    except BlockingIOError:
+        pass
+    except (BrokenPipeError, ConnectionResetError):
+        return False
+    return True
+
+
+def exit_on_signal(number, _frame):
+    raise SystemExit(128 + number)
 
 
 def main():
     if len(sys.argv) < 3:
         raise SystemExit(__doc__)
     host, port = sys.argv[1], sys.argv[2]
-    routes = [("direct", None)] + [tuple(r.split(":", 1)) for r in sys.argv[3:]]
-    if os.environ.get(IN_JUMP_ENV):
-        routes = [r for r in routes if r[0] != "relay"]
-    winner = race(routes, host, port)
-    if winner is None:
-        log(host, "every route failed")
-        raise SystemExit(1)
-    kind, value, child, banner = winner
-    log(host, "using %s%s" % (kind, ":" + value if value else ""))
-    pump(child, banner)
+    in_jump = bool(os.environ.get(IN_JUMP_ENV) or os.environ.get(CHAIN_ENV))
+    try:
+        check_target(host, port)
+        routes = parse_routes(sys.argv[3:], port, in_jump)
+        chain = check_chain(host)
+    except RouteError as error:
+        log(host, str(error))
+        raise SystemExit(2)
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, exit_on_signal)
+    contest = Race(host, port, time.monotonic() + OVERALL_TIMEOUT, chain)
+    try:
+        winner = race(contest, routes)
+        if winner is None:
+            log(host, "every route failed")
+            raise SystemExit(1)
+        kind, value, child, banner = winner
+        log(host, "using %s%s" % (kind, ":" + value if value else ""))
+        pump(child, banner)
+    finally:
+        contest.stop_all()
 
 
 if __name__ == "__main__":

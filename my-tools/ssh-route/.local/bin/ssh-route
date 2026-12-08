@@ -144,18 +144,18 @@ def parse_addresses(packet, name):
     return [address for _, address in sorted(found)]
 
 def resolve_with_system(name, timeout):
-    """The system resolver, which may know mDNS (nss-mdns, Avahi), or None."""
+    """The system resolver's IPv4 addresses, which may come from mDNS (nss-mdns, Avahi)."""
     found = []
     def lookup():
         try:
-            found.append(socket.getaddrinfo(name, None, socket.AF_INET)[0][4][0])
+            found.extend(result[4][0] for result in socket.getaddrinfo(name, None, socket.AF_INET))
         except OSError:
             pass
     worker = threading.Thread(target=lookup)
     worker.daemon = True
     worker.start()
     worker.join(timeout)
-    return found[0] if found else None
+    return list(found)
 
 def resolve_with_mdns(name, timeout):
     """Ask the LAN for the name's A and AAAA records, with unicast answers."""
@@ -175,14 +175,28 @@ def resolve_with_mdns(name, timeout):
                 break
             addresses = parse_addresses(packet, name)
             if addresses:
-                return addresses[0]
+                return addresses
+    return []
+
+def reachable(addresses, port, timeout):
+    """The first address that takes a connection, so nc does not get one that fails."""
+    for address in addresses:
+        try:
+            socket.create_connection((address, int(port)), timeout).close()
+            return address
+        except OSError:
+            continue
     return None
 
 def main():
     name, port = sys.argv[1].rstrip("."), sys.argv[2]
-    address = resolve_with_system(name, 1) or resolve_with_mdns(name, 5)
-    if address is None:
+    addresses = resolve_with_system(name, 1) or resolve_with_mdns(name, 5)
+    if not addresses:
         sys.stderr.write("ssh-route: no mDNS answer for %s on relay\n" % name)
+        sys.exit(1)
+    address = reachable(addresses, port, 3)
+    if address is None:
+        sys.stderr.write("ssh-route: no address of %s takes a connection on relay\n" % name)
         sys.exit(1)
     os.execvp("nc", ["nc", address, port])
 
@@ -233,9 +247,19 @@ def check_chain(host):
     return ",".join(chain + [host])
 
 
+def address_text(family, sockaddr):
+    """The address as nc takes it. A link-local IPv6 address needs its scope,
+    which getaddrinfo gives as an interface index, apart from the address."""
+    address = sockaddr[0]
+    if family == socket.AF_INET6 and sockaddr[3] and "%" not in address:
+        with contextlib.suppress(OSError):
+            return "%s%%%s" % (address, socket.if_indextoname(sockaddr[3]))
+    return address
+
+
 def resolve_locally(host, timeout):
-    """getaddrinfo has no timeout, and a missing .local name can hang for seconds.
-    IPv4 comes first: nc cannot use a link-local IPv6 address without its scope."""
+    """Every address of the name, IPv4 first, without repeats. getaddrinfo has
+    no timeout, and a missing .local name can hang for seconds."""
     found = []
 
     def lookup():
@@ -244,32 +268,35 @@ def resolve_locally(host, timeout):
         except OSError:
             return
         results.sort(key=lambda result: result[0] != socket.AF_INET)
-        found.extend(result[4][0] for result in results)
+        addresses = [address_text(result[0], result[4]) for result in results]
+        found.extend(sorted(set(addresses), key=addresses.index))
 
     worker = threading.Thread(target=lookup, daemon=True)
     worker.start()
     worker.join(timeout)
-    return found[0] if found else None
+    return list(found)
 
 
 def build_command(kind, value, host, port):
-    """The argv that opens the route, or None when the direct name does not resolve."""
+    """The argvs that open the route, to try in turn, or None when the direct
+    name does not resolve. Only the direct route has more than one: one per
+    address of the name."""
     if kind == "direct":
-        address = resolve_locally(host, DIRECT_RESOLVE_TIMEOUT)
-        return ["nc", address, port] if address else None
+        addresses = resolve_locally(host, DIRECT_RESOLVE_TIMEOUT)
+        return [["nc", address, port] for address in addresses] or None
     if kind == "tailcat":
-        return [MOSH_TAILCAT, "proxy", value]
+        return [[MOSH_TAILCAT, "proxy", value]]
     if kind == "jump":
         # ssh -W reads "host:port", so an IPv6 address needs brackets.
         target = "[%s]:%s" % (host, port) if ":" in host else "%s:%s" % (host, port)
-        return ["ssh", "-o", "ClearAllForwardings=yes", "-o", "RequestTTY=no", "-W", target, "--", value]
+        return [["ssh", "-o", "ClearAllForwardings=yes", "-o", "RequestTTY=no", "-W", target, "--", value]]
     if kind == "relay":
         encoded = base64.b64encode(MDNS_RESOLVER.encode()).decode()
         # python3 decodes its own source: the base64 command spells its
         # decode flag -D on macOS 12 and older, -d elsewhere.
         remote = "python3 -c 'import base64; exec(base64.b64decode(\"%s\"))' %s %s" % (
             encoded, shlex.quote(host), shlex.quote(port))
-        return ["ssh", "-T", "-o", "ClearAllForwardings=yes", "--", value, remote]
+        return [["ssh", "-T", "-o", "ClearAllForwardings=yes", "--", value, remote]]
     raise RouteError("unknown route type '%s'" % kind)
 
 
@@ -364,22 +391,39 @@ class Race:
         self.results.put(outcome)
 
     def run_attempt(self, kind, value):
-        command = build_command(kind, value, self.host, self.port)
-        if command is None:
+        commands = build_command(kind, value, self.host, self.port)
+        if not commands:
             return "failed", kind, "name does not resolve here"
         if kind == "direct":
             self.results.put(RESOLVED)
         env = None
-        if kind == "jump":
+        if kind in ("jump", "relay"):
+            # Both run ssh, whose own ProxyCommand may be another ssh-route.
+            # It must know the chain, to refuse a cycle.
             env = dict(os.environ, **{IN_JUMP_ENV: "1", CHAIN_ENV: self.chain})
+        # The addresses of a name share the route's time, so the last one
+        # still gets a turn.
+        route_deadline = min(time.monotonic() + BANNER_TIMEOUT[kind], self.deadline)
+        reasons = []
+        for index, command in enumerate(commands):
+            remaining = route_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            outcome = self.try_command(kind, value, command, time.monotonic() + remaining / (len(commands) - index),
+                                       env)
+            if outcome[0] == "won" or outcome[2] == "another route won":
+                return outcome
+            reasons.append(outcome[2] if len(commands) == 1 else "%s: %s" % (command[1], outcome[2]))
+        return "failed", kind, "; ".join(reasons) or "no time left"
+
+    def try_command(self, kind, value, command, deadline, env):
         with self.lock:
             if self.decided:
                 return "failed", kind, "another route won"
             child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
             self.children.append(child)
-        timeout = BANNER_TIMEOUT[kind]
-        banner, reason = wait_for_banner(child.stdout.fileno(), min(time.monotonic() + timeout, self.deadline),
-                                         timeout)
+        banner, reason = wait_for_banner(child.stdout.fileno(), deadline,
+                                         "%.1f" % max(deadline - time.monotonic(), 0))
         with self.lock:
             lost = self.decided
         if banner is None or lost:
@@ -439,11 +483,14 @@ def race(contest, routes):
 
 
 def pump(child, banner, in_fd=0, out_fd=1):
-    """Copy bytes both ways until the route closes and its last byte reaches ssh.
+    """Copy bytes both ways until both directions end.
 
     Every fd is non-blocking, and each direction holds at most PUMP_BUFFER
-    bytes, so neither side can block the other. When ssh closes its side,
-    the route's input closes too, and its answers still come through.
+    bytes, so neither side can block the other. Each direction ends on its
+    own, after its last byte is written: when ssh closes its side, the
+    route's input closes, and the route's answers still come through. When
+    the route's output ends, ssh's output closes, and what ssh still sends
+    still reaches the route.
     """
     to_child, from_child = child.stdin.fileno(), child.stdout.fileno()
     fds = {in_fd, out_fd, to_child, from_child}
@@ -452,22 +499,31 @@ def pump(child, banner, in_fd=0, out_fd=1):
         os.set_blocking(fd, False)
     upstream, downstream = bytearray(), bytearray(banner)
     ssh_open = child_open = True
+    up_done = down_done = False
     try:
-        while child_open or downstream:
-            readers = [fd for fd, wanted in ((in_fd, ssh_open and len(upstream) < PUMP_BUFFER),
+        while not (up_done and down_done):
+            readers = [fd for fd, wanted in ((in_fd, ssh_open and len(upstream) < PUMP_BUFFER and not up_done),
                                              (from_child, child_open and len(downstream) < PUMP_BUFFER)) if wanted]
-            writers = [fd for fd, wanted in ((to_child, bool(upstream) and not child.stdin.closed),
-                                             (out_fd, bool(downstream))) if wanted]
+            writers = [fd for fd, wanted in ((to_child, bool(upstream) and not up_done),
+                                             (out_fd, bool(downstream) and not down_done)) if wanted]
             readable, writable, _ = select.select(readers, writers, [])
             if in_fd in readable:
                 ssh_open = read_into(in_fd, upstream)
             if from_child in readable:
                 child_open = read_into(from_child, downstream)
             if to_child in writable and not write_from(to_child, upstream):
-                upstream.clear()  # the route died; its output ends next
+                upstream.clear()  # the route takes no more input
+                up_done = True
             if out_fd in writable and not write_from(out_fd, downstream):
                 return  # ssh is gone
-            if not ssh_open and not upstream and not child.stdin.closed:
+            if not up_done and not ssh_open and not upstream:
+                up_done = True
+            if not down_done and not child_open and not downstream:
+                down_done = True
+                # ssh sees the end now, not when its input ends too.
+                with contextlib.suppress(OSError):
+                    os.close(out_fd)
+            if up_done and not child.stdin.closed:
                 child.stdin.close()
     finally:
         for fd, blocking in saved.items():

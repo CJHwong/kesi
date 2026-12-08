@@ -12,7 +12,7 @@ See `examples/ssh_config`.
 
 | Route | What runs | Banner limit |
 |---|---|---|
-| direct (always first) | `nc <address> <port>` after a local name lookup | 3s |
+| direct (always first) | `nc <address> <port>` after a local name lookup, for each address in turn | 3s for all addresses together |
 | `tailcat:<alias>` | `mosh-tailcat proxy <alias>`, the alias's shared forwarder. Port 22 only. | 10s |
 | `jump:<alias>` | `ssh -W <host>:<port> <alias>` | 15s |
 | `relay:<alias>` | on the alias, a small Python resolver finds the `.local` name over mDNS, then runs `nc` | 10s |
@@ -37,15 +37,19 @@ ssh-route exits 2 without dialing when:
 - a `tailcat:` route is set for a port other than 22;
 - the host is already in the chain of jumps above it (`SSH_ROUTE_CHAIN`), or the chain is 4 jumps deep.
 
-Inside a jump, relay routes are dropped: a relay through the jump host is never faster than the caller's own.
+Jump and relay routes both pass the chain and an inside-a-jump mark to the ssh they start. Inside a jump, relay routes are dropped: a relay through the jump host is never faster than the caller's own.
+
+## Addresses
+
+A name can resolve to several addresses. The direct route tries them in order, and each gets an equal share of the time left. One that fails at once passes its time on. A link-local IPv6 address keeps its scope (`fe80::1%en0`), so `nc` can use it. The relay's resolver connects to each address it finds and gives `nc` the first one that takes the connection.
 
 ## The byte pump
 
-Every descriptor is non-blocking, and each direction buffers at most 256 KB. A slow reader stops reading from the other side, so neither side can block the other, and memory stays bounded. When ssh closes its side, the route's input closes, and the route's last bytes still reach ssh.
+Every descriptor is non-blocking, and each direction buffers at most 256 KB. A slow reader stops reading from the other side, so neither side can block the other, and memory stays bounded. Each direction ends on its own. When ssh closes its side, the route's input closes, and the route's last bytes still reach ssh. When the route's output ends, ssh's input closes, and ssh can still send.
 
 ## The mDNS resolver
 
-On the relay host it first asks the system resolver (Avahi or nss-mdns, if present) for 1 second. Then it asks the LAN for A and AAAA records for 5 seconds. It checks every packet boundary, follows compression pointers with a limit, takes only answers whose owner is the asked name, and ignores link-local IPv6, which nc cannot use without a scope. It runs on Python 3.6 or later, and the relay host needs nothing else but `nc`: python3 decodes the resolver itself.
+On the relay host it first asks the system resolver (Avahi or nss-mdns, if present) for 1 second. Then it asks the LAN for A and AAAA records for 5 seconds. It checks every packet boundary, follows compression pointers with a limit, takes only answers whose owner is the asked name, and ignores link-local IPv6, because mDNS gives no scope for it. It runs on Python 3.6 or later, and the relay host needs nothing else but `nc`: python3 decodes the resolver itself.
 
 ## Tests
 

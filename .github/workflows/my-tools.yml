@@ -1,0 +1,29 @@
+# Tests for my-tools on macOS and Linux. They use fakes for tailcat, ssh,
+# launchctl and systemctl, so they reach no host and need no secret.
+name: my-tools
+
+on:
+  push:
+    paths: ["my-tools/**", ".github/workflows/my-tools.yml"]
+  pull_request:
+    paths: ["my-tools/**", ".github/workflows/my-tools.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: mosh-tailcat
+        working-directory: my-tools/mosh-tailcat/tests
+        run: python3 -m unittest discover -p 'test_*.py' -v
+      - name: ssh-route
+        working-directory: my-tools/ssh-route/tests
+        run: python3 -m unittest discover -p 'test_*.py' -v

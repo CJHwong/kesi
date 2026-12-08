@@ -77,6 +77,14 @@ class ServerTest(unittest.TestCase):
         self.thread.start()
         self.assert_ends_within(3)
 
+    def test_a_transport_check_ends_at_once_and_says_so(self):
+        logged = []
+        self.script.log = logged.append
+        self.thread.start()
+        self.client.sendall(frame(HEADER.pack(0)))
+        self.assert_ends_within(1)
+        self.assertIn("relay ends: transport checked", logged)
+
     def test_partial_frame_counts_as_silence(self):
         mosh = mosh_port_socket()
         self.addCleanup(mosh.close)
@@ -199,6 +207,16 @@ class FakeForwarder:
             return
         if self.mode == "stall":
             return  # keep it open, read nothing, send nothing
+        if self.mode == "trickle":
+            # One byte of a frame that never completes, again and again: the
+            # socket stays readable, but no packet ever arrives.
+            connection.sendall(HEADER.pack(60000))
+            while self.mode == "trickle":
+                try:
+                    connection.sendall(b"x")
+                except OSError:
+                    return
+                time.sleep(0.05)
         reader = FrameReaderFallback()
         header_seen = False
         while True:
@@ -335,6 +353,32 @@ class LinkTest(unittest.TestCase):
         self.assertTrue(self.round_trip(link, b"after-stall", seconds=5))
         self.assertGreaterEqual(forwarder.connections, 2)
 
+    def test_trickle_of_an_unfinished_frame_still_counts_as_a_stall(self):
+        self.script.RECEIVE_TIMEOUT = 0.5
+        forwarder = FakeForwarder("trickle")
+        link = self.start_link(forwarder)
+        deadline = time.monotonic() + 3
+        while forwarder.connections < 2 and time.monotonic() < deadline:
+            self.mosh_client.sendto(b"lost", ("127.0.0.1", link.local_port))
+            time.sleep(0.1)
+        self.assertGreaterEqual(forwarder.connections, 2)
+
+    def test_any_number_of_failures_keeps_the_dialer_alive(self):
+        for failures in (1025, 10 ** 6):
+            link = self.script.TailcatLink("host", "address", 60001)
+            self.addCleanup(link.close)
+            link.failures = failures
+            self.assertLessEqual(link.redial_delay(), self.script.REDIAL_MAX_INTERVAL)
+        forwarder = FakeForwarder()
+        self.addCleanup(forwarder.close)
+        self.script.ensure_forwarder = lambda host, address: (forwarder.port, 0)
+        link = self.script.TailcatLink("host", "address", 60001)
+        link.failures = 10 ** 6
+        link.start()
+        self.addCleanup(link.close)
+        self.assertTrue(self.round_trip(link, b"after-a-million"))
+        self.assertEqual(link.failures, 0)
+
     def test_packets_without_a_stream_are_dropped_not_queued(self):
         forwarder = FakeForwarder("hangup")
         link = self.start_link(forwarder)
@@ -368,6 +412,25 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(stream.closed)
         self.assertTrue(self.round_trip(link, b"replaced"))
+
+    def test_a_replaced_stream_that_ends_late_is_not_a_failure(self):
+        class Quiet:
+            closed = False
+            number = 0
+
+            def close(self):
+                return True
+
+        link = self.script.TailcatLink("host", "address", 60001)
+        self.addCleanup(link.close)
+        old, new = Quiet(), Quiet()
+        link.stream = new
+        link.invalidate(old, "late end of an old stream", answered=False)
+        self.assertEqual(link.failures, 0)
+        self.assertIs(link.stream, new)
+        link.invalidate(new, "no packet back", answered=False)
+        self.assertEqual(link.failures, 1)
+        self.assertIsNone(link.stream)
 
     def test_close_stops_all_threads(self):
         forwarder = FakeForwarder()

@@ -1,7 +1,9 @@
 """ssh-route: route checks, the race, the SSH identification, the pump and the mDNS parser."""
+import contextlib
 import importlib.machinery
 import importlib.util
 import os
+import select
 import shutil
 import signal
 import socket
@@ -74,9 +76,9 @@ class CommandTest(unittest.TestCase):
         self.script = load_script()
 
     def test_jump_brackets_an_ipv6_target(self):
-        command = self.script.build_command("jump", "bastion", "fe80::1%en0", "22")
+        command = self.script.build_command("jump", "bastion", "fe80::1%en0", "22")[0]
         self.assertIn("[fe80::1%en0]:22", command)
-        command = self.script.build_command("jump", "bastion", "desk.local", "22")
+        command = self.script.build_command("jump", "bastion", "desk.local", "22")[0]
         self.assertIn("desk.local:22", command)
 
     def test_relay_needs_no_base64_command(self):
@@ -90,10 +92,21 @@ class CommandTest(unittest.TestCase):
             with open(path, "w") as stub:
                 stub.write("#!/bin/sh\n%s\n" % body)
             os.chmod(path, 0o755)
-        remote = self.script.build_command("relay", "relay-host", "localhost", "22")[-1]
+        server = EchoServer()
+        self.addCleanup(server.listener.close)
+        remote = self.script.build_command("relay", "relay-host", "localhost", str(server.port))[0][-1]
         result = subprocess.run(["sh", "-c", remote], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 env=dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"]), timeout=20)
-        self.assertEqual(result.stdout.strip(), "nc 127.0.0.1 22", result.stderr)
+        self.assertEqual(result.stdout.strip(), "nc 127.0.0.1 %d" % server.port, result.stderr)
+
+    def test_relay_skips_an_address_that_takes_no_connection(self):
+        namespace = {}
+        exec(self.script.MDNS_RESOLVER, namespace)
+        server = EchoServer()
+        self.addCleanup(server.listener.close)
+        # 192.0.2.1 is TEST-NET-1: nothing answers there.
+        self.assertEqual(namespace["reachable"](["192.0.2.1", "127.0.0.1"], str(server.port), 0.5), "127.0.0.1")
+        self.assertIsNone(namespace["reachable"](["192.0.2.1"], str(server.port), 0.5))
 
 
 class IdentificationTest(unittest.TestCase):
@@ -165,7 +178,8 @@ class RaceTest(unittest.TestCase):
     def run_race(self, commands, timeout=10):
         def build(kind, value, host, port):
             command = commands[kind]
-            return command() if callable(command) else command
+            command = command() if callable(command) else command
+            return [command] if command else None
 
         self.script.build_command = build
         contest = self.script.Race("desk", "22", time.monotonic() + timeout)
@@ -239,8 +253,8 @@ class RaceTest(unittest.TestCase):
         self.assertFalse(os.path.exists(pid_file), "jump ran beside tailcat")
 
     def test_banner_after_the_decision_closes_its_pipes(self):
-        self.script.build_command = lambda kind, value, host, port: python(
-            "import os, time; time.sleep(0.3); os.write(1, b'SSH-2.0-t\\r\\n'); time.sleep(30)")
+        self.script.build_command = lambda kind, value, host, port: [python(
+            "import os, time; time.sleep(0.3); os.write(1, b'SSH-2.0-t\\r\\n'); time.sleep(30)")]
         contest = self.script.Race("desk", "22", time.monotonic() + 10)
         self.addCleanup(contest.stop_all)
         threading.Timer(0.1, lambda: setattr(contest, "decided", True)).start()
@@ -249,6 +263,114 @@ class RaceTest(unittest.TestCase):
         child = contest.children[0]
         self.assertIsNotNone(child.poll())
         self.assertTrue(child.stdout.closed and child.stdin.closed)
+
+
+    def test_relay_and_jump_pass_the_chain_on(self):
+        for kind in ("jump", "relay"):
+            record = os.path.join(self.folder, kind)
+            self.script.build_command = lambda kind, value, host, port, record=record: [python(
+                "import os; open(%r, 'w').write(os.environ.get('SSH_ROUTE_CHAIN', '') + ' ' + "
+                "os.environ.get('SSH_ROUTE_IN_JUMP', ''))" % record)]
+            contest = self.script.Race("desk", "22", time.monotonic() + 10, chain="laptop,desk")
+            self.addCleanup(contest.stop_all)
+            contest.run_attempt(kind, "hop")
+            with open(record) as recorded:
+                self.assertEqual(recorded.read(), "laptop,desk 1", kind)
+
+    def test_stopping_a_route_spares_the_shared_forwarder(self):
+        forwarder_file = os.path.join(self.folder, "forwarder")
+        proxy, proxy_file = self.pid_recorder("proxy")
+        # Like mosh-tailcat proxy: start a forwarder in its own session, then
+        # wait for it without a banner.
+        proxy = python("import os, subprocess, sys, time; "
+                       "forwarder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                       "start_new_session=True); open(%r, 'w').write(str(forwarder.pid)); "
+                       "open(%r, 'w').write(str(os.getpid())); time.sleep(30)" % (forwarder_file, proxy_file))
+        self.script.build_command = lambda kind, value, host, port: [proxy]
+        contest = self.script.Race("desk", "22", time.monotonic() + 10)
+        contest.start("tailcat", "desk")
+        deadline = time.monotonic() + 5
+        while not os.path.exists(proxy_file) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        contest.stop_all()
+        with open(proxy_file) as recorded:
+            proxy_pid = int(recorded.read())
+        with open(forwarder_file) as recorded:
+            forwarder_pid = int(recorded.read())
+        self.addCleanup(lambda: os.kill(forwarder_pid, signal.SIGKILL))
+        self.assertTrue(gone(proxy_pid))
+        self.assertFalse(gone(forwarder_pid))
+
+    def test_next_address_after_one_that_fails(self):
+        server = EchoServer()
+        self.addCleanup(server.listener.close)
+        self.script.BANNER_TIMEOUT = dict(self.script.BANNER_TIMEOUT, direct=2)
+        # 192.0.2.1 is TEST-NET-1: nothing answers there.
+        self.script.resolve_locally = lambda host, timeout: ["192.0.2.1", "127.0.0.1"]
+        contest = self.script.Race("desk.local.", str(server.port), time.monotonic() + 10)
+        self.addCleanup(contest.stop_all)
+        outcome = contest.run_attempt("direct", None)
+        self.assertEqual(outcome[0], "won", outcome)
+        self.assertEqual(outcome[4], b"SSH-2.0-echo\r\n")
+
+
+class AddressTest(unittest.TestCase):
+    def setUp(self):
+        self.script = load_script()
+
+    def test_link_local_ipv6_keeps_its_scope(self):
+        name = socket.if_indextoname(1)
+        self.assertEqual(self.script.address_text(socket.AF_INET6, ("fe80::1", 22, 0, 1)), "fe80::1%" + name)
+        self.assertEqual(self.script.address_text(socket.AF_INET6, ("2001:db8::1", 22, 0, 0)), "2001:db8::1")
+        self.assertEqual(self.script.address_text(socket.AF_INET, ("192.0.2.1", 22)), "192.0.2.1")
+
+
+class PumpTest(unittest.TestCase):
+    def setUp(self):
+        self.script = load_script()
+
+    def test_route_that_closes_its_output_first_still_gets_all_input(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        record = os.path.join(folder, "input")
+        child = subprocess.Popen(python("import os, shutil, sys; os.close(1); "
+                                        "shutil.copyfileobj(sys.stdin.buffer, open(%r, 'wb'))" % record),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(child.kill)
+        ssh_in, to_pump = os.pipe()
+        from_pump, ssh_out = os.pipe()
+        thread = threading.Thread(target=self.script.pump, args=(child, b"SSH-2.0-t\r\n", ssh_in, ssh_out),
+                                  daemon=True)
+        thread.start()
+        # The route's output ends first: ssh must see that end at once.
+        received, ended = b"", False
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if not select.select([from_pump], [], [], 0.1)[0]:
+                continue
+            chunk = os.read(from_pump, 65536)
+            if not chunk:
+                ended = True
+                break
+            received += chunk
+        self.assertEqual(received, b"SSH-2.0-t\r\n")
+        self.assertTrue(ended, "ssh did not see the end of the route's output")
+        # ssh still sends, then closes. Nothing it sent may be lost.
+        payload = os.urandom(300 * 1024)
+        os.write(to_pump, payload[:1000])
+        time.sleep(0.2)
+        with os.fdopen(to_pump, "wb") as writer:
+            writer.write(payload[1000:])
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "pump did not end")
+        child.stdin.close()
+        child.wait(5)
+        with open(record, "rb") as recorded:
+            self.assertEqual(recorded.read(), payload)
+        for fd in (ssh_in, from_pump):
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 class EchoServer:

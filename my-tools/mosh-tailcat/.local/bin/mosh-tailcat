@@ -6,7 +6,7 @@ dumbpipe carry byte streams only, so a host reached through them gets no
 mosh. This script carries each mosh UDP packet as a length-prefixed frame
 on a tailcat stream, and redials the stream when it drops. All sessions to
 one host share one "tailcat forward" process, started on first use and left
-running; its pid and ports are in ~/.cache/mosh-tailcat/<host>.port. The ssh login
+running; its pid and ports are in ~/.cache/mosh-tailcat/fw-<hash>.port. The ssh login
 that starts mosh-server also goes through it, so only tailcat is used.
 
 Usage:
@@ -38,14 +38,17 @@ address is what a client needs to reach the server.
 """
 import contextlib
 import fcntl
+import hashlib
 import os
 import pty
 import random
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -71,10 +74,12 @@ REDIAL_INTERVAL = 1.0
 REDIAL_MAX_INTERVAL = 15.0
 DIAL_TIMEOUT = 5
 FORWARDER_START_TIMEOUT = 15
-# A warm forwarder returns the sshd banner in about 0.3s, a cold one in 2s.
-# A probe and a cold start must fit in ssh-route's 10s for a tailcat route.
+# A warm forwarder answers a probe in about 0.1s, a cold one in 2s. A dead
+# transport never answers: measured, both ports hang after the listener
+# restarts or stops. A probe and a cold start must fit in ssh-route's 10s
+# for a tailcat route.
 FORWARDER_PROBE_TIMEOUT = 5
-# A forwarder that fails its probe is replaced at once, because after a
+# A forwarder whose transport fails its probe is replaced at once, because after a
 # listener restart it never reaches the host again. Then no other
 # replacement for this long, by any session: while the host is down, a new
 # forwarder fixes nothing. A forwarder that answers ends the wait.
@@ -99,6 +104,11 @@ POLL_INTERVAL = 0.5
 STATS_INTERVAL = 300
 LOG_MAX_BYTES = 1000000
 FORWARD_LOG_MAX_BYTES = 256 * 1024
+# The listener's log on macOS, which launchd writes and never rotates. Linux
+# sends it to the journal, which has its own limits.
+LISTENER_LOG_MAX_BYTES = 1000000
+# macOS <sys/fcntl.h>. Python names it only from 3.9.
+F_GETPATH = getattr(fcntl, "F_GETPATH", 50)
 # launchd and Ghostty start commands with PATH=/usr/bin:/bin:/usr/sbin:/sbin,
 # which holds neither tailcat nor mosh-client. These come after the caller's PATH.
 TOOL_DIRS = ("~/.local/bin", "~/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin")
@@ -107,6 +117,13 @@ EX_UNAVAILABLE = 69
 MAX_DATAGRAM = 65535
 FORWARDED_ENV = ("COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
 FRAME_HEADER = struct.Struct(">H")
+# A header for port 0 asks the host's relay to hang up at once. Any answer,
+# even that hang-up, proves the transport works, whatever sshd does.
+PROBE_PORT = 0
+# RFC 4253, 4.2: the identification line, and the lines a server may send first.
+MAX_IDENTIFICATION = 255
+MAX_PREAMBLE_LINE = 1024
+MAX_PREAMBLE = 8192
 # The alias names files in CACHE_DIR, so it cannot hold "/" or start with ".".
 ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*\Z")
 COLOUR_QUERY = b"\033]10;?\033\\\033]11;?\033\\"
@@ -139,6 +156,60 @@ def rotate(path, limit):
             os.replace(path, path + ".1")
     except FileNotFoundError:
         pass
+
+
+def trim_forward_log(path):
+    """Copy the running forwarder's log to .1 and empty it. A rename would not
+    do: the forwarder keeps writing to the renamed file. It appends, so its
+    next line lands at the start of the emptied file."""
+    try:
+        if os.path.getsize(path) <= FORWARD_LOG_MAX_BYTES:
+            return
+        shutil.copyfile(path, path + ".1")
+        os.truncate(path, 0)
+    except FileNotFoundError:
+        pass  # a forwarder from an older version logs under another name
+    except OSError as error:
+        log("cannot trim %s (%s)" % (path, error))
+
+
+def fd_path(fd):
+    """The path of the file that fd has open. On macOS, /dev/fd/N copies fd
+    with its write-only mode, so the file cannot be read through it."""
+    if sys.platform == "darwin":
+        return fcntl.fcntl(fd, F_GETPATH, bytes(1024)).split(b"\0")[0]
+    return os.readlink("/proc/self/fd/%d" % fd)
+
+
+def trim_appended_log(fd, limit):
+    """Keep the newest half of the log that fd writes to, in place. For the
+    listener's stderr: launchd opens that file and nothing rotates it. Only a
+    regular file opened for appending, because every writer's next line must
+    land at its new end. A line another writer adds during the trim can be lost."""
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_size <= limit:
+            return
+        if not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND:
+            return
+        # Relays of one listener share this file. A lock on an open of our
+        # own, not on the shared fd, keeps a second trim from running on
+        # what the first left, which would empty the log.
+        with open(fd_path(fd), "rb") as reader:
+            opened = os.fstat(reader.fileno())
+            if (opened.st_dev, opened.st_ino) != (status.st_dev, status.st_ino):
+                return  # the path now names another file
+            fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            size = os.fstat(fd).st_size
+            if size <= limit:
+                return
+            reader.seek(size - limit // 2)
+            kept = reader.read()
+            kept = kept[kept.find(b"\n") + 1:]
+            os.ftruncate(fd, 0)
+            os.write(fd, kept)
+    except OSError:
+        pass  # a log that cannot be trimmed must not stop a session
 
 
 def log(message):
@@ -208,6 +279,8 @@ def port_from_header(frame):
         log("the stream has no port header")
         return None
     port = FRAME_HEADER.unpack(frame)[0]
+    if port == PROBE_PORT:
+        return None  # a client checks the transport; see transport_answers
     if not MOSH_PORTS[0] <= port <= MOSH_PORTS[1]:
         log("port %d is outside mosh's range %d-%d" % ((port,) + MOSH_PORTS))
         return None
@@ -280,7 +353,7 @@ def pass_frame(payload, stdout, udp_holder, reasons, done):
     if not udp_holder:
         port = port_from_header(payload)
         if port is None:
-            return "bad header"
+            return "transport checked" if payload == FRAME_HEADER.pack(PROBE_PORT) else "bad header"
         udp_holder.append(open_udp(port, stdout, reasons, done))
         return None
     try:
@@ -294,6 +367,7 @@ def pass_frame(payload, stdout, udp_holder, reasons, done):
 
 def serve_connection(stdin=0, stdout=1):
     """Relay between the tailcat stream on stdin and stdout and a local mosh-server."""
+    trim_appended_log(2, LISTENER_LOG_MAX_BYTES)
     # Non-blocking: a stalled stream must not hold a write forever.
     os.set_blocking(stdout, False)
     done = threading.Event()
@@ -317,8 +391,15 @@ def prepare_cache():
     os.chmod(CACHE_DIR, 0o700)
 
 
-def cache_path(host, suffix):
-    return os.path.join(CACHE_DIR, "%s.%s" % (host, suffix))
+def cache_path(name, suffix):
+    return os.path.join(CACHE_DIR, "%s.%s" % (name, suffix))
+
+
+def forwarder_key(address):
+    """The name of the forwarder's files. One forwarder serves every alias of
+    an address: two with one client key break each other. A hash, because the
+    address is enough to reach the listener and file names are not private."""
+    return "fw-" + hashlib.sha256(address.encode()).hexdigest()[:16]
 
 
 def write_atomically(path, text):
@@ -354,18 +435,22 @@ def parse_elapsed(text):
 
 
 def forwarder_process(pid):
-    """(address, age in seconds) of a live "tailcat forward" this user runs at
-    pid, or None for any other process. After a reboot a pid can name
-    another program, and a recorded port can belong to one."""
-    result = subprocess.run(["ps", "-p", str(pid), "-o", "uid=", "-o", "stat=", "-o", "etime=", "-o", "command="],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    """(address, age in seconds, start time) of a live "tailcat forward" this
+    user runs at pid, or None for any other process. After a reboot a pid can
+    name another program, and a recorded port can belong to one."""
+    # lstart is in the caller's locale, and the record must match across
+    # sessions started from shells with different locales.
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "uid=", "-o", "stat=", "-o", "etime=", "-o", "lstart=",
+                             "-o", "command="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                            env=dict(os.environ, LC_ALL="C"))
     words = result.stdout.split()
-    if len(words) < 6 or words[0] != str(os.getuid()) or words[1].startswith("Z"):
+    # lstart is five words: "Tue Dec  8 22:43:36 2026".
+    if len(words) < 11 or words[0] != str(os.getuid()) or words[1].startswith("Z"):
         return None
-    address = forward_address(words[3:])
+    address = forward_address(words[8:])
     if address is None:
         return None
-    return address, parse_elapsed(words[2])
+    return address, parse_elapsed(words[2]), " ".join(words[3:8])
 
 
 def forward_address(command):
@@ -396,14 +481,14 @@ def kill_forwarders(address):
             pass
 
 
-def start_forwarder(host, address):
+def start_forwarder(key, address):
     """Start a detached "tailcat forward" for the host.
 
     It maps two local ports: one to the relay (remote port 1, which the
     server's exec service takes) and one to the host's sshd (remote port 22).
     Return (pid, relay port, ssh port).
     """
-    log_file_path = cache_path(host, "forward.log")
+    log_file_path = cache_path(key, "forward.log")
     rotate(log_file_path, FORWARD_LOG_MAX_BYTES)
     kill_forwarders(address)
     with os.fdopen(os.open(log_file_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as forward_log:
@@ -417,7 +502,7 @@ def start_forwarder(host, address):
         process.kill()
         process.wait()
         raise
-    log("%s: started forwarder pid %d, relay port %d, ssh port %d" % ((host, process.pid) + ports))
+    log("%s: started forwarder pid %d, relay port %d, ssh port %d" % ((key, process.pid) + ports))
     return (process.pid,) + ports
 
 
@@ -435,38 +520,81 @@ def wait_for_ports(process, log_file_path, start_offset):
     raise ForwarderError("tailcat forward printed no ports in %ds. See %s" % (FORWARDER_START_TIMEOUT, log_file_path))
 
 
-def forwarder_answers(ssh_port):
-    """True if the host's sshd banner comes through the forwarder. After the host's
-    listener restarts, a forwarder still runs and listens, but nothing gets through,
-    and it does not recover on its own."""
+def transport_answers(relay_port):
+    """True if the host's relay answers through the forwarder. After the host's
+    listener restarts, a forwarder still runs and listens, but nothing gets
+    through, and it does not recover on its own. The probe skips sshd: a
+    stopped sshd must not cost the mosh streams their forwarder."""
+    try:
+        with socket.create_connection(("127.0.0.1", relay_port), timeout=FORWARDER_PROBE_TIMEOUT) as probe:
+            probe.sendall(encode_frame(FRAME_HEADER.pack(PROBE_PORT)))
+            # The relay hangs up. An old relay that sends something first
+            # answers too.
+            probe.recv(1)
+    except OSError:
+        return False
+    return True
+
+
+def scan_identification(data):
+    """("ok", None) once data holds a full SSH-2.0 identification line,
+    ("more", None) while it may still come, or ("bad", why). Copied from
+    ssh-route, which must stay one file too."""
+    start = 0
+    while True:
+        newline = data.find(b"\n", start)
+        line = data[start:] if newline < 0 else data[start:newline + 1]
+        is_identification = line.startswith(b"SSH-")
+        limit = MAX_IDENTIFICATION if is_identification else MAX_PREAMBLE_LINE
+        if len(line) > limit:
+            return "bad", "a line longer than %d bytes" % limit
+        if newline < 0:
+            return "more", None
+        if is_identification:
+            if line.startswith(b"SSH-2.0-") or line.startswith(b"SSH-1.99-"):
+                return "ok", None
+            return "bad", "not SSH protocol 2"
+        start = newline + 1
+        if start > MAX_PREAMBLE:
+            return "bad", "more than %d bytes before an SSH banner" % MAX_PREAMBLE
+
+
+def sshd_answers(ssh_port):
+    """None if the host's sshd sends its identification through the forwarder,
+    else why not."""
     deadline = time.monotonic() + FORWARDER_PROBE_TIMEOUT
     received = b""
     try:
         with socket.create_connection(("127.0.0.1", ssh_port), timeout=FORWARDER_PROBE_TIMEOUT) as probe:
-            # sshd may send other lines before its banner (RFC 4253, 4.2).
-            while b"SSH-" not in received and len(received) < 8192:
+            while True:
+                state, reason = scan_identification(received)
+                if state == "ok":
+                    return None
+                if state == "bad":
+                    return "it answered, but %s" % reason
                 probe.settimeout(max(deadline - time.monotonic(), 0.01))
                 chunk = probe.recv(4096)
                 if not chunk:
-                    return False
+                    return "it hung up before an SSH banner"
                 received += chunk
-    except OSError:
-        return False
-    return received.startswith(b"SSH-") or b"\nSSH-" in received
+    except socket.timeout:
+        return "no SSH banner in %ds" % FORWARDER_PROBE_TIMEOUT
+    except OSError as error:
+        return str(error)
 
 
 @contextlib.contextmanager
-def host_lock(host):
-    """Hold the host's lock, or raise ForwarderError after LOCK_TIMEOUT."""
-    fd = os.open(cache_path(host, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+def forwarder_lock(key):
+    """Hold the forwarder's lock, or raise ForwarderError after LOCK_TIMEOUT."""
+    fd = os.open(cache_path(key, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        acquire_lock(fd, host)
+        acquire_lock(fd, key)
         yield
     finally:
         os.close(fd)
 
 
-def acquire_lock(fd, host):
+def acquire_lock(fd, key):
     # Poll, because flock has no timeout and a hung holder must not hang us.
     deadline = time.monotonic() + LOCK_TIMEOUT
     while True:
@@ -475,13 +603,13 @@ def acquire_lock(fd, host):
             return
         except BlockingIOError:
             if time.monotonic() > deadline:
-                raise ForwarderError("another mosh-tailcat held the %s lock for %ds" % (host, LOCK_TIMEOUT))
+                raise ForwarderError("another mosh-tailcat held the %s lock for %ds" % (key, LOCK_TIMEOUT))
         time.sleep(0.1)
 
 
-def replacement_wait(host):
-    """Seconds until the host's forwarder may be replaced, and why. 0 means now."""
-    record = read_numbers(cache_path(host, "replaced"), 2)
+def replacement_wait(key):
+    """Seconds until the forwarder may be replaced, and why. 0 means now."""
+    record = read_numbers(cache_path(key, "replaced"), 2)
     if record is None:
         return 0, ""
     replaced_at, count = record
@@ -489,9 +617,9 @@ def replacement_wait(host):
     return max(0, REPLACE_INTERVAL - elapsed), "it was replaced %ds ago, %d time(s) in a row" % (elapsed, count)
 
 
-def note_replacement(host, answered):
+def note_replacement(key, answered):
     """Count replacements in a row; a forwarder that answers ends the row."""
-    path = cache_path(host, "replaced")
+    path = cache_path(key, "replaced")
     if answered:
         if os.path.exists(path):
             os.remove(path)
@@ -501,38 +629,86 @@ def note_replacement(host, answered):
     write_atomically(path, "%d %d\n" % (int(time.time()), count + 1))
 
 
-def ensure_forwarder(host, address):
-    """Return (relay port, ssh port) of the host's shared forwarder, starting it if needed.
+def read_started(key):
+    try:
+        with open(cache_path(key, "started")) as started_file:
+            return started_file.read().strip() or None
+    except FileNotFoundError:
+        return None
 
-    All sessions to a host share one forwarder. Two tailcat processes with the
-    same client key are one WireGuard peer at two endpoints, and a redial from
-    the second one times out while the first is alive. Raise ForwarderError
-    when there is none to use now.
+
+def recorded_forwarder(key, host):
+    """(pid, relay port, ssh port, our process) of the recorded forwarder, or None.
+
+    The file holds "<pid> <relay port> <ssh port>". Older versions of this
+    script named it after the alias, and read it too, so its format stays.
+    "Our process" means the pid still runs the "tailcat forward" this script
+    started, not a later process that got the same pid.
+    """
+    recorded = read_numbers(cache_path(key, "port"), 3)
+    if recorded is not None:
+        running = forwarder_process(recorded[0])
+        started = read_started(key)
+        if running is not None and (started is None or running[2] == started):
+            return tuple(recorded) + (running,)
+    # An older version that still runs records only "<alias>.port". If it
+    # replaced the forwarder, that file names the live one.
+    by_alias = read_numbers(cache_path(host, "port"), 3)
+    if by_alias is None or by_alias == recorded:
+        return None
+    running = forwarder_process(by_alias[0])
+    if running is None:
+        return None
+    return tuple(by_alias) + (running,)
+
+
+def record_forwarder(key, host, pid, relay_port, ssh_port, started):
+    text = "%d %d %d\n" % (pid, relay_port, ssh_port)
+    write_atomically(cache_path(key, "port"), text)
+    if started:
+        write_atomically(cache_path(key, "started"), started + "\n")
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(cache_path(key, "started"))
+    # Older processes look the forwarder up by alias. Without this, one would
+    # start a second forwarder, which would kill this one.
+    write_atomically(cache_path(host, "port"), text)
+
+
+def ensure_forwarder(host, address):
+    """Return (relay port, ssh port) of the address's shared forwarder, starting it if needed.
+
+    All sessions to an address share one forwarder, whatever alias they use.
+    Two tailcat processes with the same client key are one WireGuard peer at
+    two endpoints, and a redial from the second one times out while the first
+    is alive. Raise ForwarderError when there is none to use now.
     """
     prepare_cache()
-    port_file_path = cache_path(host, "port")
-    with host_lock(host):
-        # The file holds "<pid> <relay port> <ssh port>". Older versions of
-        # this script read it too, so its format stays.
-        recorded = read_numbers(port_file_path, 3)
-        running = forwarder_process(recorded[0]) if recorded else None
-        if running is not None and running[0] == address:
-            if forwarder_answers(recorded[2]):
-                note_replacement(host, answered=True)
-                return recorded[1], recorded[2]
-            wait, why = replacement_wait(host)
+    key = forwarder_key(address)
+    # Older versions take only "<alias>.lock" and use only "<alias>.port".
+    # Taking that lock too, always after the key's, keeps them out while
+    # this one reads and writes the records.
+    with forwarder_lock(key), forwarder_lock(host):
+        recorded = recorded_forwarder(key, host)
+        if recorded is not None and recorded[3][0] == address:
+            pid, relay_port, ssh_port, running = recorded
+            trim_forward_log(cache_path(key, "forward.log"))
+            trim_forward_log(cache_path(host, "forward.log"))  # an older version's forwarder
+            if transport_answers(relay_port):
+                note_replacement(key, answered=True)
+                record_forwarder(key, host, pid, relay_port, ssh_port, running[2])
+                return relay_port, ssh_port
+            wait, why = replacement_wait(key)
             if wait > 0:
                 raise ForwarderError("%s: the forwarder does not reach the host; %s, so it is kept for %ds more"
                                      % (host, why, wait))
-            log("%s: forwarder pid %d does not reach the host, replacing it" % (host, recorded[0]))
-            note_replacement(host, answered=False)
-        elif running is not None:
-            log("%s: forwarder pid %d dials an old address, replacing it" % (host, recorded[0]))
-        if running is not None:
+            log("%s: forwarder pid %d does not reach the host, replacing it" % (host, pid))
+            note_replacement(key, answered=False)
             with contextlib.suppress(ProcessLookupError):
-                os.kill(recorded[0], signal.SIGKILL)
-        pid, relay_port, ssh_port = start_forwarder(host, address)
-        write_atomically(port_file_path, "%d %d %d\n" % (pid, relay_port, ssh_port))
+                os.kill(pid, signal.SIGKILL)
+        pid, relay_port, ssh_port = start_forwarder(key, address)
+        running = forwarder_process(pid)
+        record_forwarder(key, host, pid, relay_port, ssh_port, running[2] if running else None)
         return relay_port, ssh_port
 
 
@@ -675,7 +851,10 @@ class TailcatLink:
     def redial_delay(self):
         if self.failures == 0:
             return 0
-        return min(REDIAL_MAX_INTERVAL, REDIAL_INTERVAL * 2 ** (self.failures - 1)) * random.uniform(0.5, 1.0)
+        # Cap the exponent first: 2 ** 1024 is too large for a float, and the
+        # error would end the dialer after a long outage.
+        doublings = min(self.failures - 1, 32)
+        return min(REDIAL_MAX_INTERVAL, REDIAL_INTERVAL * 2 ** doublings) * random.uniform(0.5, 1.0)
 
     def dial(self):
         """A new live stream, or None. Never raises: the dialer must outlive any failure."""
@@ -699,11 +878,12 @@ class TailcatLink:
         reason = "stream closed"
         try:
             while not stream.closed:
-                readable = select.select([stream.connection], [], [], POLL_INTERVAL)[0]
-                if not readable and stream.stalled():
+                # Check the deadline on every pass: bytes of a frame that never
+                # completes keep the socket readable, but deliver no packet.
+                if stream.stalled():
                     reason = "no packet back for %ds" % RECEIVE_TIMEOUT
                     break
-                if not readable:
+                if not select.select([stream.connection], [], [], POLL_INTERVAL)[0]:
                     continue
                 frames = stream.receive()
                 if frames is None:
@@ -712,13 +892,13 @@ class TailcatLink:
         except (OSError, ValueError) as error:
             # ValueError: select() on a connection that close() just closed.
             reason = "receive failed (%s)" % error
-        if stream.last_received is None:
-            self.failures += 1
-        self.invalidate(stream, reason)
+        self.invalidate(stream, reason, answered=stream.last_received is not None)
 
     def deliver(self, stream, frames):
         for payload in frames:
-            # A replaced stream's late packets are old state; drop them.
+            # A replaced stream's late packets are old state; drop them. The
+            # check takes no lock, so one packet can still pass as the stream
+            # is replaced. mosh drops a packet older than the state it has.
             if self.stream is not stream:
                 return
             stream.last_received = time.monotonic()
@@ -732,11 +912,19 @@ class TailcatLink:
                 self.dropped += 1
                 log("dial %d: cannot pass a packet to mosh-client (%s)" % (stream.number, error))
 
-    def invalidate(self, stream, reason):
-        """Mark the stream dead and close it. Safe from any thread, any number of times."""
+    def invalidate(self, stream, reason, answered=True):
+        """Mark the stream dead and close it. Safe from any thread, any number of times.
+
+        A stream that never answered counts as a failed dial, but only while
+        it is the live one: an old stream's reader can end after a new stream
+        took over, and must not slow the next redial. The count changes under
+        the lock, before the dialer wakes and reads it.
+        """
         with self.condition:
             if self.stream is stream:
                 self.stream = None
+                if not answered:
+                    self.failures += 1
                 self.condition.notify_all()
         if stream.close():
             log("dial %d: %s" % (stream.number, reason))
@@ -1038,12 +1226,13 @@ def run_with_passed_colours(command):
 # --- doctor --------------------------------------------------------------------
 
 def first_line(command):
+    """(the first line the command prints, whether it ran and exited 0)."""
     try:
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return "missing (%s)" % error
+        return "missing (%s)" % error, False
     lines = result.stdout.strip().splitlines()
-    return lines[0] if lines else "no output (exit %d)" % result.returncode
+    return (lines[0] if lines else "no output (exit %d)" % result.returncode), result.returncode == 0
 
 
 def file_mode_note(path, private):
@@ -1054,22 +1243,29 @@ def file_mode_note(path, private):
 
 
 def doctor_forwarder(host, address):
-    """One line about the host's forwarder. Read-only: it starts and kills nothing."""
-    recorded = read_numbers(cache_path(host, "port"), 3)
+    """(one line about the forwarder, whether it is a problem). Read-only: it
+    starts and kills nothing. No forwarder yet is not a problem."""
+    key = forwarder_key(address)
+    recorded = read_numbers(cache_path(key, "port"), 3) or read_numbers(cache_path(host, "port"), 3)
     if recorded is None:
-        return "no forwarder recorded; the next session starts one"
-    pid, relay_port, ssh_port = recorded
-    running = forwarder_process(pid)
+        return "no forwarder recorded; the next session starts one", False
+    running = recorded_forwarder(key, host)
     if running is None:
-        return "pid %d is gone; the next session starts a new forwarder" % pid
-    if running[0] != address:
-        return "pid %d dials an old address; the next session replaces it" % pid
+        return "pid %d is gone; the next session starts a new forwarder" % recorded[0], False
+    pid, relay_port, ssh_port, process = running
+    if process[0] != address:
+        return "pid %d dials an old address; the next session starts a new forwarder" % pid, False
     started = time.monotonic()
-    answers = forwarder_answers(ssh_port)
-    state = "sshd answers in %.1fs" % (time.monotonic() - started) if answers else "sshd does not answer"
-    replaced = read_numbers(cache_path(host, "replaced"), 2)
+    transport = transport_answers(relay_port)
+    transport_note = "transport answers in %.1fs" % (time.monotonic() - started) if transport else \
+        "transport does not answer"
+    sshd = sshd_answers(ssh_port) if transport else None
+    sshd_note = "" if not transport else ", sshd answers" if sshd is None else ", sshd does not answer (%s)" % sshd
+    replaced = read_numbers(cache_path(key, "replaced"), 2)
     extra = ", replaced %d time(s) in a row" % replaced[1] if replaced else ""
-    return "pid %d, up %ds, relay port %d, ssh port %d, %s%s" % (pid, running[1], relay_port, ssh_port, state, extra)
+    line = "pid %d, up %ds, relay port %d, ssh port %d, %s%s%s" % (
+        pid, process[1], relay_port, ssh_port, transport_note, sshd_note, extra)
+    return line, not transport or sshd is not None
 
 
 def doctor_hosts():
@@ -1078,12 +1274,12 @@ def doctor_hosts():
         print("hosts: %s does not exist" % HOSTS_FILE, file=sys.stderr)
         return 1
     print("hosts: %s, %s" % (HOSTS_FILE, file_mode_note(HOSTS_FILE, private=True)), file=sys.stderr)
+    problems = 1 if os.stat(HOSTS_FILE).st_mode & 0o077 else 0
     try:
         entries = read_hosts()
     except SystemExit as error:
         print("  %s" % error.code, file=sys.stderr)
-        return 1
-    problems = 0
+        return problems + 1
     seen = {}
     for host, address in entries.items():
         if not ALIAS.match(host):
@@ -1091,25 +1287,29 @@ def doctor_hosts():
             problems += 1
             continue
         if address in seen:
-            print("  %s: same address as %s; two forwarders with one key break each other" % (host, seen[address]),
-                  file=sys.stderr)
-            problems += 1
+            print("  %s: same address as %s, so it shares that forwarder" % (host, seen[address]), file=sys.stderr)
+            continue
         seen[address] = host
-        print("  %s: %s" % (host, doctor_forwarder(host, address)), file=sys.stderr)
+        line, problem = doctor_forwarder(host, address)
+        print("  %s: %s" % (host, line), file=sys.stderr)
+        problems += problem
     return problems
 
 
 def doctor_listener():
-    """The listener on this machine, if it has one."""
+    """The listener on this machine, if it has one. Return 1 if it is not running."""
     if not os.path.exists(ADDRESS_FILE):
         print("listener: none on this machine (no %s)" % ADDRESS_FILE, file=sys.stderr)
-        return
+        return 0
     age = int(time.time() - os.path.getmtime(ADDRESS_FILE))
     if sys.platform == "darwin":
-        state = first_line(["sh", "-c", "launchctl print gui/$(id -u)/dev.tailcat.mosh-tailcat | grep -m1 'state ='"])
+        state, _ = first_line(["sh", "-c", "launchctl print gui/$(id -u)/dev.tailcat.mosh-tailcat | grep -m1 'state ='"])
+        running = state.strip() == "state = running"
     else:
-        state = first_line(["systemctl", "--user", "is-active", "mosh-tailcat.service"])
+        state, _ = first_line(["systemctl", "--user", "is-active", "mosh-tailcat.service"])
+        running = state.strip() == "active"
     print("listener: address written %ds ago, service %s" % (age, state.strip()), file=sys.stderr)
+    return 0 if running else 1
 
 
 def doctor_log():
@@ -1128,15 +1328,22 @@ def doctor_log():
 
 
 def doctor():
-    """Print what a broken session needs checked. Exit 1 if something is wrong."""
+    """Print what a broken session needs checked. Exit 1 if a check failed:
+    a missing tool, a private file others can read, a forwarder or sshd that
+    does not answer, or a listener that is not running. Past problems in the
+    log are history, not a failed check."""
+    problems = 0
     for name, command in (("python", [sys.executable, "--version"]), ("tailcat", ["tailcat", "version"]),
                           ("mosh-client", ["mosh-client", "--version"]), ("mosh-server", ["mosh-server", "--version"]),
                           ("ssh", ["ssh", "-V"]), ("nc", ["sh", "-c", "command -v nc"])):
-        print("%s: %s" % (name, first_line(command)), file=sys.stderr)
+        line, ran = first_line(command)
+        print("%s: %s" % (name, line), file=sys.stderr)
+        problems += not ran
     if os.path.isdir(CACHE_DIR):
         print("cache: %s, %s" % (CACHE_DIR, file_mode_note(CACHE_DIR, private=True)), file=sys.stderr)
-    problems = doctor_hosts()
-    doctor_listener()
+        problems += bool(os.stat(CACHE_DIR).st_mode & 0o077)
+    problems += doctor_hosts()
+    problems += doctor_listener()
     doctor_log()
     return 1 if problems else 0
 

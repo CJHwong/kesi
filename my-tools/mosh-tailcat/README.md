@@ -20,21 +20,24 @@ mosh over [tailcat](https://github.com/tailscale/tailcat). You need no account, 
 
 A stream is dialing, live or dead. The link never blocks on a dead one.
 
-- A stream dies when the forwarder closes it, when a write cannot finish in 5 seconds, or when mosh-client kept sending for 10 seconds and nothing came back. mosh sends heartbeats both ways in an idle session: in 120-second idle tests, also at 100 ms delay and 20% loss, the stream was never dropped.
-- A dead stream closes once, and its late packets are dropped. The dialer makes a new stream at once, then waits 1, 2, 4 seconds and so on, up to 15 seconds, with a random part.
+- A stream dies when the forwarder closes it, when a write cannot finish in 5 seconds, or when mosh-client kept sending for 10 seconds and no whole frame came back. A stream that brings only a byte now and then still counts as silent. mosh sends heartbeats both ways in an idle session: in 120-second idle tests, also at 100 ms delay and 20% loss, the stream was never dropped.
+- A dead stream closes once, and its late packets are dropped. One packet that was already on its way can still reach mosh-client, which drops it as old. The dialer makes a new stream at once, then waits 1, 2, 4 seconds and so on, up to 15 seconds, with a random part. It keeps dialing after any number of failures.
+- A stream that ends after a newer one replaced it does not count as a failure.
 - While no stream is live, packets from mosh-client are dropped, not queued. mosh sends its current state again, so an old packet would only add lag.
 - The local UDP port never changes. The new stream reaches a new relay with a new source port, and mosh-server roams to it, because mosh trusts its key, not the address. Neither mosh-client nor mosh-server restarts.
 
 ### The shared forwarder
 
-All sessions to one host share one `tailcat forward`. Two tailcat processes with the same client key are one WireGuard peer at two endpoints, and break each other.
+All sessions to one tailcat address share one `tailcat forward`, whatever alias they use. Two tailcat processes with the same client key are one WireGuard peer at two endpoints, and break each other.
 
-- `~/.cache/mosh-tailcat/<alias>.port` holds `<pid> <relay port> <ssh port>`. Older versions read the same file, so its format stays.
-- `<alias>.lock` keeps two processes from starting a forwarder at once. A caller waits at most 40 seconds.
-- Before a session uses the forwarder, it checks that the pid is a `tailcat forward` of this user for this address, and that sshd's banner comes through it.
-- If the banner does not come, the forwarder is replaced at once: after a listener restart, an old forwarder never reaches the host again. Then no session replaces it again for 30 seconds. While the host is down, all sessions together start at most one forwarder per 30 seconds, not one per session per dial. When the host is back, recovery waits at most 30 seconds.
-- The probe goes to sshd. If only sshd is down, the forwarder looks broken and is replaced every 30 seconds, and each replacement drops the live mosh streams for a moment. mosh-server survives that.
-- A start that fails kills its own child. A start also kills any unrecorded forwarder for the same address.
+- The forwarder's files in `~/.cache/mosh-tailcat` are named after a hash of the address, `fw-<hash>`, not after the alias. Two aliases for one address use one forwarder.
+- `fw-<hash>.port` holds `<pid> <relay port> <ssh port>`. `fw-<hash>.started` holds the start time of that pid, so a pid that a later process took is never used or killed as the forwarder.
+- `<alias>.port` gets the same 3 numbers. Older versions read only that file. A new version also reads it, so during an upgrade it uses a forwarder that an older version started. An older version that still runs uses only that file, so another alias of the same address can still start a second forwarder until the older processes end. Start new sessions after an upgrade.
+- `fw-<hash>.lock` keeps two processes from starting a forwarder at once. A caller also takes `<alias>.lock`, the lock of older versions, so an older process cannot change the records at the same time. A caller waits at most 40 seconds for each lock.
+- Before a session uses the forwarder, it checks that the pid is a `tailcat forward` of this user for this address. Then it checks the transport: it opens the relay port and sends a header for port 0. The host's relay hangs up at once. Any answer, also that hang-up, means the path to the host works. Measured: a live path answers in 0.05 to 0.4 seconds. A dead path, or a listener that restarted, never answers, and the probe gives up after 5 seconds.
+- sshd is not part of this check. A forwarder whose path works stays, also when sshd is down. `doctor` checks sshd on its own.
+- If the transport does not answer, the forwarder is replaced at once: after a listener restart, an old forwarder never reaches the host again. Then no session replaces it again for 30 seconds. While the host is down, all sessions together start at most one forwarder per 30 seconds, not one per session per dial. When the host is back, recovery waits at most 30 seconds.
+- A start that fails kills its own child. A start also kills any unrecorded forwarder for the same address. A replacement kills the old pid only if it is still the recorded forwarder.
 
 ## Install
 
@@ -57,7 +60,10 @@ Host:
 
 - **macOS**: a LaunchAgent in `~/Library/LaunchAgents`. It runs while you are logged in, and starts again at login after a reboot. Its logs are in `~/Library/Logs/mosh-tailcat*.log`.
 - **Linux**: a systemd user unit. Without lingering, it stops when you log out. To keep it running: `sudo loginctl enable-linger $USER`. systemd before 254 ignores `RestartSteps` and restarts every 15 seconds. Logs: `journalctl --user -u mosh-tailcat`.
-- **Running install.sh again** changes nothing when the service file is the same and the listener runs. If the listener is stopped, the script starts it. A new file is checked first, with `plutil -lint` or `systemd-analyze verify`. Then the listener restarts, and the script waits for a fresh address file. If the listener does not start, the script restores the previous file and starts that.
+- **Running install.sh again** changes nothing when the service file is the same and the listener is healthy: it runs, and it wrote its address after it started. A listener that is stopped, or that wrote no address since it started, is restarted. A new file is checked first, with `plutil -lint` or `systemd-analyze verify`. Then the listener restarts, and the script waits for a fresh address file.
+- **If the new listener does not start**, or the run gets INT, TERM or HUP, the script puts back the previous file and the previous state of the listener. A signal during that undo waits until the undo ends. After a failed first install, it removes the service file and stops the listener, so nothing stays.
+- **The service file is replaced in one step**: the script writes a temporary file next to it and renames it. A service file that is a link stays a link, and the file it points to gets the new content.
+- **Two runs at once take turns.** A run holds `~/.config/mosh-tailcat/install.lock` and waits up to 120 seconds for another run. A lock whose run is gone is taken over.
 - **A restart drops every stream through the listener.** mosh-server keeps running, and clients redial within seconds. Run install.sh over a route that does not use the listener.
 - **To add or revoke a client**, run install.sh with the new list of `--allow` keys. A revoked client cannot connect after the restart.
 - **If an upgrade fails** and the script cannot restore the previous file: run `install.sh --print` to see the file it wants, then fix the file or rerun the script with the last good arguments.
@@ -68,13 +74,13 @@ Host:
 
 - the version of each tool;
 - the modes of the hosts file and the cache;
-- for each alias: the forwarder pid and age, its ports, whether sshd answers through it, and how many replacements in a row it had;
+- for each alias: the forwarder pid and age, its ports, whether the transport answers and how fast, whether sshd answers through it, and how many replacements in a row it had. An alias that shares another alias's forwarder says so;
 - the listener on this machine, if it has one;
 - the last problems and counters from the log.
 
-It exits 1 when the hosts file is damaged or two aliases share an address.
+It exits 1 when it finds a problem: a missing tool, a hosts file or cache that other users can read, a damaged hosts file, a forwarder whose transport or sshd does not answer, or a listener that is installed here but does not run. Past problems in the log do not count.
 
-The client log is `~/.cache/mosh-tailcat/client.log`. It records dials, dead streams and their reasons, forwarder starts and replacements, and counters every 5 minutes and at the end of a session. At 1 MB it moves to `client.log.1`. The forwarder log `<alias>.forward.log` moves aside at 256 KB when a forwarder starts. No log line holds a tailcat address or a mosh key.
+The client log is `~/.cache/mosh-tailcat/client.log`. It records dials, dead streams and their reasons, forwarder starts and replacements, and counters every 5 minutes and at the end of a session. At 1 MB it moves to `client.log.1`. The forwarder log `fw-<hash>.forward.log` is copied to `.1` and emptied when it passes 256 KB. A session checks it each time it uses the forwarder, so a forwarder that runs for weeks does not fill the disk. A forwarder that an older version started still logs to `<alias>.forward.log`, which is checked the same way. No log line holds a tailcat address or a mosh key.
 
 ## Security
 
@@ -87,12 +93,12 @@ The client log is `~/.cache/mosh-tailcat/client.log`. It records dials, dead str
 
 ## Limits
 
-- **TCP carries the datagrams.** One lost packet holds back the packets behind it until TCP resends it, so packet loss turns into delay, and mosh cannot skip stale state. On a clean path this costs little. See Measurements. The tailcat library can carry UDP (`DialUDPPort`, up to 1232 bytes per datagram), but the `tailcat` command has no client for it. A UDP path would need a small Go helper, which this package does not include.
+- **TCP carries the datagrams.** One lost packet holds back the packets behind it until TCP resends it, so packet loss turns into delay, and mosh cannot skip stale state. On a clean path this costs little. See Measurements. The tailcat library can carry UDP (`DialUDPPort`, up to 1232 bytes per datagram), but the `tailcat` command serves UDP only for its perf test and has no UDP client. A UDP path needs a small Go program on both sides. A test of one is under Measurements. This package does not include it.
 - `mosh-tailcat proxy` reaches the host's port 22 only.
+- When the shared forwarder dies, the session that notices first starts a new one. Another session probes it 5 seconds later, gets no answer, and replaces it too. The likely cause is that a new forwarder's first WireGuard handshake can take about 5 seconds more. The logs of the version before this one show the same double replacement. See the four-session results under Measurements.
 - The aliases `server`, `doctor` and `proxy` collide with commands.
-- Two aliases for one address get two forwarders, which break each other. `doctor` reports it.
 - tmux in the session survives a network outage. A reboot of the host, or the end of mosh-server, ends the mosh session. tmux keeps its own sessions only while its server runs: in a test, a killed mosh-server left tmux running, and `mosh-tailcat <alias> -- tmux attach` found the pane still at work.
-- The client log and the forwarder log rotate at a fixed size. The listener's log does not: on macOS, `~/Library/Logs/mosh-tailcat.err.log` gets one line per relay and per tailcat connection and grows until you remove it. On Linux, journald limits it.
+- On macOS, launchd writes the listener's log, `~/Library/Logs/mosh-tailcat.err.log`, and nothing rotates it. Each relay keeps the newest half when the file passes 1 MB, in place, because launchd keeps writing to the same open file. A line that another relay writes during that moment can be lost. On Linux, journald limits the log.
 
 ## Troubleshooting
 
@@ -138,6 +144,32 @@ Recovery: the time from the end of a fault until a keystroke echoes. In every ca
 - Mixed versions work. A new client with an old listener recovered like new with new (restart 18 s, blackhole 10 s in 3 s). An old client with a new listener behaves like the old client: the recovery comes from the client.
 
 Startup until the remote command runs: 2.7 s warm and 3.3 s with a new forwarder, before and now. Direct mosh takes 1.6 s. ssh over tailcat takes 0.8 s warm and 2.2 s cold.
+
+### Rerun on 2026-12-09
+
+Same machines, container and method as above, with the version in this folder. One run of 100 keystrokes per cell.
+
+Echo latency in ms, p50 / p95 / p99:
+
+| Path | clean | delay 100 ms | loss 5% | delay 100 ms, loss 5% |
+|---|---|---|---|---|
+| mosh, direct UDP | 35 / 44 / 44 | 170 / 186 / 187 | 34 / 44 / 91 | 174 / 189 / 238 |
+| mosh-tailcat | 37 / 48 / 51 | 171 / 183 / 188 | 36 / 150 / 221 | 179 / 383 / 395 |
+| mosh over tailcat UDP (test program, not included) | 38 / 54 / 94 | 177 / 240 / 292 | 35 / 47 / 101 | 177 / 264 / 333 |
+
+Recovery with this version, one run each unless stated: kill the shared forwarder 5.5 s, kill the relay 0.06 s, restart the listener 17.6 s, blackhole 10 s 3.0 s, blackhole 40 s 25.3 s. 50 relay kills in a row: all recovered, median 0.17 s, and open files and threads stayed flat. Four sessions sharing one forwarder, then kill it: 1 of 5 runs finished, with all four back in 10.8 to 13.9 s. In the other 4 runs, the log shows every session dialing a new stream within about 12 s, but the test saw no echo within its limit. The cause is not found. A variant that typed one key in each session before the kill recovered all four in 12.9 s. The version before this one also gave no result in 2 runs on that day.
+
+Startup until the remote command runs: 2.7 s warm. Cold, the first start took 3.3 s, and later cold starts took 8.2 to 8.4 s. The version before this one also took 8.2 s in 3 of 3 cold starts on the same day. The extra 5 seconds is likely one more WireGuard handshake from the new forwarder. That is not measured.
+
+The datagram test program uses the tailcat Go library v0.8.0. The client side gives mosh-client a local UDP port and sends each datagram with `DialUDPPort`. The host side takes the flow with `OnUDP` and passes it to mosh-server on `127.0.0.1`. Measured with it:
+
+- The largest mosh datagram, while the screen filled with random text, was 449 bytes. That is far below the 1232-byte limit.
+- With 5% loss, its p95 matches direct mosh. A lost packet no longer holds back the ones behind it.
+- After a 10 s or 40 s blackhole, the session answered again in 0.7 to 3.7 s, in 4 runs.
+- A session idle for 150 s still echoed at once. The host closes a UDP flow after 2 minutes without traffic, and mosh's heartbeats keep it open.
+- Right after a 40 s blackhole, one new client failed its dial, which gave up after 10 s. The test program dials once and does not retry.
+
+Not measured, for this version and the test program: real DERP relays, real NAT, a real network switch on a laptop, and a listener restart under the test program.
 
 ## Tests
 

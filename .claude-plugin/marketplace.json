@@ -65,7 +65,7 @@
       "name": "browser",
       "description": "Reuse of logged-in browser sessions in headless automation.",
       "source": "./plugins/browser",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "category": "productivity",
       "tags": [
         "browser",

@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: memory-not-returned-after-batch
+expected_outcome: |
+  Tells allocated from reserved memory, uses empty_cache and malloc_trim at the process boundary, measures MemAvailable, and waits for a killed child's memory to unmap.

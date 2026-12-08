@@ -102,7 +102,7 @@
       "name": "hardware",
       "description": "Make ML inference fast and lean on specific hardware. Today: NVIDIA GB10 (DGX Spark).",
       "source": "./plugins/hardware",
-      "version": "0.2.0",
+      "version": "0.3.3",
       "category": "development",
       "tags": [
         "gb10",

@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: ncu-counter-permission
+expected_outcome: |
+  Leaves the counter permission to the owner, falls back to Nsight Systems as the first pass, and checks ncu metrics availability before planning counter-based work.

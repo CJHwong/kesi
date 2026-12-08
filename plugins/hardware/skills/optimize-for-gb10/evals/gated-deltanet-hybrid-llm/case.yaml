@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: gated-deltanet-hybrid-llm
+expected_outcome: |
+  Suspects the Gated DeltaNet layers running a slow fallback instead of their fused kernels, and proves it per layer before changing anything.

@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: cublas-preload-on-new-stack
+expected_outcome: |
+  Checks the record's conditions before copying a cuBLAS preload fix, notes the newer stack already runs native nvjet_sm121 GEMMs, asks for a trace, and treats any library swap as a quality decision.

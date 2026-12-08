@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: nvfp4-checkpoint-no-saving
+expected_outcome: |
+  Separates storage format from compute format: finds whether the NVFP4 checkpoint is weight-only or decoded to bf16 at load, reads the kernel names, and measures memory with MemAvailable.

@@ -10,12 +10,29 @@ Read the upstream engine at its pinned revision, not only the local adapter.
 |---|---|---|
 | `.to("cpu")`, `.cpu()`, `offload`, `low_vram`, `device_map="auto"` with CPU offload, a `finally` that moves a model back to the CPU | Both sides are the same RAM. The move frees almost nothing and copies at page-fault speed. | A device-to-host copy into new pageable memory ran at about 160 MB/s (7.26 GB in 45.6 s). Removing a per-song generator offload in a 3B music model cut a warm song from 103.7 to 110.9 s down to 61.9 to 62.5 s, and the lowest `MemAvailable` moved only 0.4 GiB. Output samples identical. (2026-12-04, torch 2.15.0+cu132) |
 | A decoder or helper moved back to the CPU after each use | Same as above. | Keeping a music model's audio decoder on the device after the first song: decode 3.5 s to 1.6 s on repeats, the process held about 1 GiB more, PCM identical. (2026-12-05) |
-| `model.to(device)` on safetensors memory-mapped tensors | The device copy reads through the map at page-fault speed. | mmap-backed tensors reached the device at 128 MB/s; the same tensors read into ordinary memory moved at 14 GiB/s. A video LoRA edit fell from 94.34 to 87.11 s warm and a staged upsampler move cut a warm job from 92.99 to 74.89 s. MP4s byte-identical. (2026-12-05, torch 2.15.0+cu132) |
-| Reading safetensors shards tensor by tensor through mmap page faults | Same. | About 170 MB/s through mmap against about 1.2 GB/s with a reader that takes each tensor's bytes in one pass. A 17.9 GB load went from 112 s to 42 s from disk, and 29 s from page cache. (historical, single-workload, 2026-11) |
+| `model.to(device)` on safetensors memory-mapped tensors | The device copy from mapped pages is slow, whether the file is in page cache or not. | mmap-backed tensors reached the device at 128 MB/s; the same tensors read into ordinary memory moved at 14 GiB/s. A video LoRA edit fell from 94.34 to 87.11 s warm and a staged upsampler move cut a warm job from 92.99 to 74.89 s. MP4s byte-identical. (2026-12-05, torch 2.15.0+cu132). With a verified cold cache: 0.14 GB/s cold and 0.14 to 0.17 GB/s warm. (2026-12-07, see the load table below) |
+| A loader that reads safetensors with buffered `read()` calls, per tensor or the whole file, to avoid mmap | It avoids the slow device copy, but on a cold cache a buffered read is slower than a copy out of the map. | Cold: per-tensor `readinto` 0.98 to 1.19 GB/s and one whole-file `read()` 0.92 GB/s, against 4.8 GB/s for `.clone()` out of the map then `.to(device)`. (2026-12-07, see the load table below). The 2026-11 row "mmap 170 MB/s against a one-pass reader 1.2 GB/s" compared the device copy from mapped pages, not the disk read. |
 | Model built in FP32, run under bf16 autocast | The kernels cast each weight to bf16 on every call anyway, so FP32 storage only doubles memory. | Holding the autocast Linear and Conv1d weights at bf16 cut a TTS child from 26,251 to 13,381 MiB resident and the idle machine footprint from 30.3 to 16.1 GiB. WAV and PCM hashes identical. (2026-12-05, torch 2.7.1+cu128) |
 | Whole-model upcast to FP32 at load, then cast down | The load peak carries the FP32 copy. | Skipping the upcast for the autocast weights, upcasting only the other tensors, and cloning the mmap-backed bf16 weights into ordinary memory before the device move: cold peak 27.22 to 19.85 GiB, idle 16.8 to 14.6 GiB. Ten cases byte-identical. (2026-12-05, torch 2.7.1+cu128) |
 
 Gate an integrated-only change on the integrated flag (see `hardware.md`). A discrete card keeps the upstream behaviour.
+
+## Load a checkpoint onto the device
+
+Measured 2026-12-07 on one DGX Spark: one 5.07 GB bf16 safetensors shard with 101 tensors, local NVMe, safetensors 0.8.0, torch 2.15.0+cu132. Each run in a fresh process, two runs per cell. Cold means the cache was verified empty with the method in `diagnosis.md`.
+
+| Method | Cold GB/s | Warm GB/s | `MemAvailable` drop |
+|---|---|---|---|
+| `safe_open`, then `get_tensor(name).to("cuda")` (mmap-backed) | 0.14 | 0.14 to 0.17 | 9.4 to 10.6 GiB |
+| `safe_open`, then `get_tensor(name).clone().to("cuda")` | 4.8 | 10.2 to 10.7 | 4.7 to 5.2 GiB |
+| `safetensors.torch.load_file(path, device="cuda")` | 1.9 to 2.0 | 5.5 to 5.7 | 5.3 to 5.7 GiB |
+| `readinto` each tensor's bytes into a host tensor, then `.to("cuda")` | 0.98 to 1.19 | 9.0 to 9.5 | 4.9 to 5.3 GiB, peak RSS 1.1 GiB |
+| one `read()` of the whole file, parse, then `.to("cuda")` | 0.92 | 2.1 | 12.0 to 13.9 GiB |
+
+- Copy out of the map first. `.clone()` then `.to(device)` was the fastest path both cold and warm.
+- A direct `.to(device)` on a mapped tensor took 35 s for 5 GB, cold or warm. The mechanism is measured: the time is the same with the file fully in page cache, so the cost is the copy from mapped pages, not the disk.
+- A buffered reader holds the least host memory (per tensor) but reads 4 to 5x slower cold than a faulted copy on this disk. Why the mapped copy reads faster cold is not measured. About 650 KB per major fault suggests large readahead; that is a hypothesis.
+- A cold and a warm load differ by 2 to 10x. Say which one you measured.
 
 ## Release memory after a load
 

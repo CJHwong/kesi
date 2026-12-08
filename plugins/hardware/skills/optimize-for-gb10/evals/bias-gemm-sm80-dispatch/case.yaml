@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: bias-gemm-sm80-dispatch
+expected_outcome: |
+  Finds the bias epilogue that moves a GEMM off nvjet_sm121 onto an sm80 WMMA kernel, tests fused against split on the exact shape, and splits only a measured bad shape.

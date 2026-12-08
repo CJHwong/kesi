@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: cold-vs-warm-load-timing
+expected_outcome: |
+  Separates cold disk load, warm page-cache load, first compile and warm runs before calling a startup change a win, and keeps the inductor cache persistent.

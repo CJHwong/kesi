@@ -47,6 +47,21 @@ Hypothesis, not measured: compiling an FP8 or NVFP4 linear together with its act
 - **Quantization and static cache interact** (historical, single-workload, 2026-11): a Gemma prompt-enhancer decoder ran 27.7 tok/s bf16 eager, 23.8 NVFP4 eager, 33.7 bf16 static cache, 60.0 NVFP4 static cache. NVFP4 alone lost; with a static cache it won. Compare precision and cache or compile together, not one at a time.
 - Count the realized tokens. One compiled song looked 7% faster only because it had 1614 tokens against 1690.
 
+### Prefill and decode pull apart (measured 2026-12-07 to 08, one 9B Qwen3.5 rewriter, 2469-token prompt, torch 2.15.0+cu132, torchao 0.18.0)
+
+Profile the two phases separately. Decode at batch 1 reads every weight once per token, so it is bound by bandwidth. Prefill is bound by compute. A format can win one phase and lose the other. KL is the mean KL divergence against the bf16 reference, teacher-forced on its own rewrites.
+
+| Build | Prefill (ms) | Decode (ms per token) | KL | Verdict |
+|---|---|---|---|---|
+| fp8 dynamic per-row, `KernelPreference.TORCH` | 1431 | 62.9 | 0.010 to 0.011 | Kept |
+| fp8 body and fp8 output head | 1428 | 55.9 | 0.0105 to 0.0112 | Kept |
+| int4 weight-only (`Int4WeightOnlyConfig`, tinygemm, group 128) | 5052 | 40.1 | 0.121 to 0.124 | Rejected: prefill dequantizes every matmul with more than one row |
+| NVFP4 W4A4, eager activation quantization | 3434 | 86.0 | 0.107 to 0.111 | Rejected: it quantizes the activations on every token at M=1 |
+
+- torchao's int4 `PLAIN` and `PRESHUFFLED` layouts and `Float8DynamicActivationInt4` need the `mslk` package.
+- **The output head is a large hidden read.** A 248,320 x 4096 bf16 head is 2 GB per token. Holding it in fp8 took decode from 62.9 to 55.9 ms with no measured KL cost. Quantizing the whole head on the device beside the loaded model peaked at 25.3 to 31.8 GiB allocated, against 18.2 for the model. Per-row scales let you quantize the head in row slices instead (measured 2026-12-08): 31 slices of 8192 rows gave a result identical to the whole quantize (`torch.equal` true on the fp8 data and the scales), and the model served from the sliced pack gave bitwise-equal last-token logits.
+- **Part of decode is launch gaps.** One fp8 decode token made 4670 kernel launches: 54.6 ms of kernels in 63.3 ms of wall time. CUDA graph replay over a static cache took decode to 45.8 ms. Check that the cache semantics match before you adopt it on a hybrid-attention model. There, a static cache's logits drifted from the dynamic cache's (KL mean 0.0049, max 0.072) and the greedy tokens diverged at token 31, so the graph was dropped.
+
 ## A bias can change the GEMM kernel
 
 A GEMM with a bias (`addmm`, `nn.Linear` with bias) can leave cuBLAS's native `nvjet_sm121` kernel for an sm80 CUTLASS kernel. The effect depends on the shape and is not predictable from the width.
@@ -84,6 +99,67 @@ How to act: profile with `record_shapes` to find the layer, test fused against s
 - **Triton's bundled `ptxas` rejects `sm_121a`** (Triton 3.9). Set `TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas` (or the toolkit's `ptxas`) before a Triton or torchao kernel compiles.
 
 Check each worker environment on its own. A child process that pins an old torch pins all of the above.
+
+## CUDA 12 and CUDA 13 libraries in one environment
+
+A soname's number is that library's own version, not the CUDA major. The torch 2.15.0+cu132 bundle ships `libcudart.so.13` and `libcublas.so.13` next to `libcufft.so.12`, `libcusolver.so.12` and `libcusparse.so.12`. Do not read the CUDA major from those numbers.
+
+1. Read the CUDA runtime from the `libcudart` soname, and the bundle from the directory each library resolved from. For a running process: `grep -E 'libcu(dart|blas|blasLt|dnn)' /proc/<pid>/maps`. For an extension before you load it: `ldd ext.so | grep -E 'cudart|cublas'`. `pip list` shows what is installed, not what loaded.
+2. Inside one CUDA major, the first library to load wins. Preloading `nvidia-cublas-cu12==12.9.1.4` before torch 2.7.1+cu128 replaced its bundled cuBLAS 12.8.3 (measured, see "Old wheels"). Confirm the swap in `/proc/<pid>/maps`.
+3. An extension built against one CUDA runtime and loaded into torch built against another is not measured on GB10. Do not predict how it fails. Build it against the CUDA major of the torch it loads into.
+4. torch's `cpp_extension` raises an error when nvcc's major version differs from `torch.version.cuda`, and only warns on a minor mismatch (torch 2.15 source). nvcc 13.0 with torch cu132 is the warning case.
+5. Each worker environment has its own bundle. A torch 2.7.1+cu128 child and a torch 2.15.0+cu132 child on the same machine run different cuBLAS, cuDNN and CUPTI builds (measured 2026-12-07 on one machine: cuBLAS 12.9.1 in a torch 2.8.0+cu129 child, 13.4.1 in torch 2.15.0+cu132 children).
+
+## Build a custom extension for SM121
+
+Which binary a GB10 can run. The rules are NVIDIA's (CUDA programming guide and nvcc documentation, v13.5). Each row was also run on one GB10 on 2026-12-08: a one-thread kernel built with nvcc 13.0.88, driver 580 series (measured).
+
+| Target in the binary | Runs on compute capability 12.1 |
+|---|---|
+| `sm_121`, `sm_121a` SASS | Yes (measured). `sm_121a` runs only on 12.1 (official). |
+| `sm_120` SASS | Yes (measured). SASS runs on the same major with an equal or higher minor (official). |
+| `sm_120f` SASS | Yes (measured). 12.0 and 12.1 are one family (official). |
+| `sm_120a` SASS | No (measured): "no kernel image is available for execution on the device". An `a` target runs only on the exact capability it names (official). |
+| `sm_90`, `sm_100`, any other major | No (measured, same error). SASS does not cross a major version (official). |
+| `compute_80`, `compute_90`, `compute_100` PTX | Yes, by JIT at load (measured for `compute_80` and `compute_90`; official for `compute_100`). The JIT costs time on the first load, and the code uses only the instructions that the older PTX version has. |
+| `compute_90a`, `compute_100a` PTX | No (measured for `compute_100a`, same error). Architecture-specific PTX does not move to another architecture (official). |
+
+How to act:
+
+1. Read what a binary carries before you guess: `cuobjdump --list-elf --list-ptx lib.so`. If it carries no SM12x SASS and no plain PTX, it cannot run on GB10.
+2. Read what the torch wheel carries: `torch.cuda.get_arch_list()`. torch 2.15.0+cu132 lists `sm_80`, `sm_90`, `sm_100`, `sm_110` and `sm_120`, with no `sm_121`.
+3. If `TORCH_CUDA_ARCH_LIST` is unset, torch 2.15's `cpp_extension` limits the device capability to the highest `sm_` in that list, so the extension builds for `12.0+PTX` on GB10. That runs. Set `TORCH_CUDA_ARCH_LIST` yourself when the build must be explicit: `"12.1"`, `"12.0;12.1"`, or `"12.1a"` (the 2.15 list accepts each). The named arch `"Blackwell"` expands to `10.0;10.3;12.0;12.1+PTX`.
+4. For CMake or a direct nvcc call, use `-gencode arch=compute_121,code=sm_121`, and add `code=compute_121` to embed PTX. nvcc 13.0 lists `sm_121` and `compute_121`. Check `nvcc --list-gpu-code` on your toolkit.
+5. Use an `a` target only when the code needs an architecture-specific instruction. Build `sm_121a` for GB10, not `sm_120a`: an `sm_120a` binary does not run on 12.1.
+6. A Triton kernel compiles for `sm_121a` at run time. Triton 3.9's bundled `ptxas` rejects it; set `TRITON_PTXAS_PATH` (see "Old wheels").
+7. Read the capability check in the code, not only the build. torchao 0.18 gates its NVFP4 path on `is_sm_at_least_100()`, a "10.0 or higher" check, so SM121 passes it. A check written as "equal to 10.0" or "equal to 9.0" sends SM121 to its fallback. A "10.0 or higher" check proves only that the gate passes, not that the selected kernel has an SM12x build. The kernel name in a trace decides.
+
+## Linear attention and Gated DeltaNet
+
+Models with Gated DeltaNet or other linear-attention layers (for example Qwen3.5) call optional kernel packages. When a package is missing, a torch fallback runs, and the model still works. Measured on one DGX Spark (2026-12-07, transformers 5.24.1, torch 2.15.0+cu132, a Qwen3.5 prompt rewriter):
+
+1. **Find out which path runs.** transformers 5.24.1 wraps the hub kernels (`causal_conv1d`, `fla`) with `use_kernel_func_from_hub_with_fallback`. Without those packages, the torch fallback runs and logs a "falling back to its reference PyTorch implementation" line per function at the first call. A log that rotates or a child whose output is dropped loses that line, so the trace is the firmer test: profile one prefill and one decode token, and look for `torch_chunk_gated_delta_rule` and `torch_recurrent_gated_delta_rule`.
+2. **The Triton package runs on SM121.** `fla-core` 0.6.1 is pure Python plus Triton. It ran on GB10 and matched the torch path (bf16 KL divergence 0.0006 against bf16).
+3. **Size the gain before you add it.** It saved 370 ms of prefill at 2469 tokens (the fallback's chunked rule took 430 ms; prefill went from 1431 to 1059 ms) and about 3 ms per decode token (62.9 to 60.0 ms). The whole rewrite gained about 6%.
+4. **Count the first call.** In a cold Triton cache, the first call spent 32.7 s on autotuning. The cache key is the model dimensions, not the sequence length, so one warm-up per model covers every prompt length. Run that warm-up in the environment's prepare step, not in the user's first request. The cache (`TRITON_CACHE_DIR`, default `~/.triton/cache`) held 519 files and no prompt text.
+5. Pin the package by version, and fetch it in the environment's build step, not lazily at load.
+
+
+A dtype, a config name or a checkpoint format does not prove the arithmetic. The kernel name is one test. These are the others, in order of cost.
+
+1. **The weight at run time.** Read `type(module.weight)` and its `dtype` after the load. A torchao W4A4 layer holds an `NVFP4Tensor` subclass. A plain bf16 `Parameter` means the loader widened the weight at load. In one measured image model, a weight-only NVFP4 encoder pack ran on bf16 `nvjet` GEMMs.
+2. **The kernel set per GEMM.** The native NVFP4 W4A4 GEMM on SM121 is `cutlass3x_sm120_bstensorop_..._ue4m3xe2m1`, with the activation quantization kernels beside it (measured in a video pipeline, 2026-12-07). A bf16 GEMM (`nvjet_sm121_*` or `cutlass_80_*`) where you expected that kernel means the path computes in bf16.
+3. **The throughput at a large shape.** Time the layer alone at a shape where the format should win, such as 8192³. Native NVFP4 W4A4 measured 161 to 163 TFLOP/s against 93 to 96 for bf16. A figure at or below the bf16 band at such a shape means the path is not block-scaled tensor-core work, or activation quantization dominates. Split the kernel time to tell them apart.
+4. **The capability gate in the library.** See step 7 of the build section. The gate tells you which branch the code takes; the trace tells you what that branch runs.
+
+## SIMT and sm80 fallbacks outside cuBLAS
+
+A Triton kernel, a custom CUDA extension or a library's own GEMM can run without tensor cores, or with older tensor-core instructions, and its name does not say so.
+
+1. Compare the achieved TFLOP/s with the bf16 band (93 to 100 TFLOP/s on wide shapes). A dense GEMM far below the band at a wide shape needs an explanation.
+2. Read the instructions. For a compiled binary: `cuobjdump -sass lib.so | grep -cE 'HMMA|IMMA|QMMA|OMMA'`. A GEMM kernel with no MMA instruction runs on the CUDA cores. For a Triton kernel, read the compiled kernel's `asm["ptx"]` for `mma`, or its `asm["sass"]`.
+3. A kernel name with `sm80`, `cutlass_80` or `wmma` runs Ampere-era tensor-core instructions. They run on SM121 and can be slow at some shapes (see the bias section). `magma_sgemmEx` is a SIMT GEMM (measured, cuBLAS 12.8.3).
+4. A library that compiles at install time without your target builds whatever its default list names. Read its build log or `cuobjdump` its library (see the build section).
 
 ## Elementwise hot spots
 

@@ -78,12 +78,27 @@ If you see the fault, stop the measurement and tell the machine's owner. The col
 1. `nvidia-smi` shows total memory use as `N/A`. This is expected: there is no dedicated GPU memory. Per-process GPU memory is still listed.
 2. `cudaMemGetInfo` and `torch.cuda.mem_get_info` ignore memory the kernel could reclaim. They can read lower than what you can allocate. Read `MemAvailable` in `/proc/meminfo` as well.
 3. For a peak, sample `MemAvailable` (for example five times a second) from before the submit to the end, and report the drop from a baseline. Say whether the baseline had the model resident.
-4. Page cache holds model files after a load. It is reclaimable, but a cold load and a warm load differ: one 17.9 GB load took 42 s from disk and 29 s from page cache. Say which one you measured.
+4. Page cache holds model files after a load. It is reclaimable, but a cold load and a warm load differ: one 17.9 GB load took 42 s from disk and 29 s from page cache. Say which one you measured. To measure a cold load without root, see "Measure a cold load on a shared machine".
 5. Do not add RSS, CUDA allocated and `MemAvailable` together. They overlap.
 6. Track allocated against reserved. The allocator keeps freed blocks; a cast or a load can leave reserved memory high until `torch.cuda.empty_cache()`.
 7. glibc keeps freed host pages in its arena. After a large host-side transient, `malloc_trim(0)` returned 2.7 to 3.2 GiB in one measured child while the CUDA counters did not move.
 
-## Profilers on GB10
+## Measure a cold load on a shared machine
+
+Warnings first:
+
+- `posix_fadvise(POSIX_FADV_DONTNEED)` evicts the file's pages for every process on the machine, not only yours. Evict only a file you own, or a private copy of it. Never evict a weight file another project may load next.
+- Do not drop the page cache machine-wide (`/proc/sys/vm/drop_caches`). It needs root, and it makes every other user's next load cold.
+- DONTNEED does not evict a page another process has mapped. If the file stays resident after the evict, stop and report. Do not retry in a loop.
+
+Procedure (measured to work without sudo on a DGX Spark, 2026-12-07):
+
+1. Open the file read-only and call `os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)`.
+2. Verify with `mincore`: map the file, call libc `mincore` through `ctypes`, and count resident pages. Accept the run as cold only at 0% resident (the measured runs read 0.0%). Treat a warm run as warm only at 100%.
+3. Load in a fresh process. A process that already touched the file is not cold.
+4. Corroborate with the disk read counters: the device's sectors read in `/proc/diskstats` or `/sys/block/<dev>/stat`, before and after. On a cold run they rose by the file size; on a warm run by 0. These counters are machine-wide, so another job's reads add to them. They support a cold read; they do not prove it.
+5. Report the file size, the cold and warm figures, the resident fraction before and after, and the method.
+
 
 | Tool | State | Use |
 |---|---|---|

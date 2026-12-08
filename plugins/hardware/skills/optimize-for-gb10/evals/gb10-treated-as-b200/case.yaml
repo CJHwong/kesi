@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: gb10-treated-as-b200
+expected_outcome: |
+  Corrects the user's B200 or RTX 5090 assumptions with the skill's official and measured GB10 figures, computes the decode floor from weight bytes and bandwidth, and invents no GB10 figure.

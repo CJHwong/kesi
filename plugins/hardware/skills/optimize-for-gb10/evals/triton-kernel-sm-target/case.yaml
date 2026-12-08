@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: triton-kernel-sm-target
+expected_outcome: |
+  Separates what the skill measured about SM121 targets (sm_120 binaries run, no sm_121 in the wheel arch_list, bundled ptxas rejects sm_121a) from SM100 assumptions, and verifies with a kernel name in a trace.

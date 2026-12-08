@@ -8,55 +8,44 @@ setup holds private values, so only examples are here.
 How `ssh` and `mosh-tailcat` reach a host. ssh-route tries the routes in this order.
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "trebuchet ms, verdana, arial, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "edgeLabelBackground": "#ffffff", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1", "titleColor": "#0f172a"}, "flowchart": {"nodeSpacing": 36, "rankSpacing": 60, "padding": 14}}}%%
-flowchart TB
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "trebuchet ms, verdana, arial, sans-serif", "fontSize": "15px", "edgeLabelBackground": "#ffffff", "clusterBkg": "#f8fafc", "clusterBorder": "#e2e8f0"}, "flowchart": {"curve": "linear", "nodeSpacing": 30, "rankSpacing": 70, "padding": 12}}}%%
+flowchart LR
   subgraph client["your machine"]
     direction TB
-    ssh("ssh host")
-    mosh("mosh-tailcat alias")
-    route("ssh-route<br><i>ProxyCommand</i>")
-    proxy("mosh-tailcat proxy")
-    forwarder("tailcat forwarder<br><i>one per host, shared</i>")
+    mosh("mosh-tailcat")
+    route("ssh-route")
   end
-  hop("jump or relay host")
+  tailcat("2. tailcat")
+  lan("1. LAN")
+  hop("3. jump host")
   subgraph host["host"]
     direction TB
-    listener("listener<br><i>tailcat serve</i>")
-    sshd("sshd :22")
-    relay("mosh-tailcat server<br><i>UDP relay</i>")
     moshserver("mosh-server")
+    sshd("sshd")
   end
-
-  ssh --> route
-  route -->|"1 direct, on the LAN"| sshd
-  route -->|"2 tailcat"| proxy
-  proxy --> forwarder
-  route -->|"3 jump or relay"| hop
+  mosh --> tailcat
+  route --> tailcat
+  route --> lan
+  route --> hop
+  tailcat --> moshserver
+  tailcat --> sshd
+  lan --> sshd
   hop --> sshd
-  mosh -->|"login, then mosh packets"| forwarder
-  forwarder ==>|tailcat| listener
-  listener --> sshd
-  listener --> relay
-  relay --> moshserver
 
-  classDef entry fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0c4a6e
+  classDef entry fill:#dbeafe,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
   classDef lan fill:#dcfce7,stroke:#22c55e,stroke-width:2px,color:#14532d
   classDef tail fill:#fef3c7,stroke:#f59e0b,stroke-width:2px,color:#78350f
   classDef hopc fill:#ede9fe,stroke:#8b5cf6,stroke-width:2px,color:#4c1d95
-  classDef mosh fill:#fce7f3,stroke:#ec4899,stroke-width:2px,color:#831843
-  class ssh,route entry
-  class sshd lan
-  class proxy,forwarder,listener tail
+  classDef moshc fill:#fce7f3,stroke:#ec4899,stroke-width:2px,color:#831843
+  class route entry
+  class sshd,lan lan
+  class tailcat tail
   class hop hopc
-  class mosh,relay,moshserver mosh
-  linkStyle 0 stroke:#0284c7,stroke-width:2px
-  linkStyle 1 stroke:#22c55e,stroke-width:2px
-  linkStyle 2,3 stroke:#f59e0b,stroke-width:2px
-  linkStyle 4,5 stroke:#8b5cf6,stroke-width:2px
-  linkStyle 6 stroke:#ec4899,stroke-width:2px
-  linkStyle 7 stroke:#f59e0b,stroke-width:3px
-  linkStyle 8 stroke:#f59e0b,stroke-width:2px
-  linkStyle 9,10 stroke:#ec4899,stroke-width:2px
+  class mosh,moshserver moshc
+  linkStyle 0,4 stroke:#ec4899,stroke-width:2px
+  linkStyle 1,5 stroke:#f59e0b,stroke-width:2px
+  linkStyle 2,6 stroke:#22c55e,stroke-width:2px
+  linkStyle 3,7 stroke:#8b5cf6,stroke-width:2px
 ```
 
 ## mosh-tailcat

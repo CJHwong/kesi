@@ -11,12 +11,14 @@ mosh over [tailcat](https://github.com/tailscale/tailcat), with tmux colours.
 
 - Host: `mosh-tailcat/listener/install.sh --allow <client key>`
 - Client: `~/.config/mosh-tailcat/hosts`, see `mosh-tailcat/examples/hosts`
+- How it works, the listener, limits and troubleshooting: `mosh-tailcat/README.md`
 
 ## ssh-route
 
 An ssh ProxyCommand that tries the LAN, then tailcat, jump and relay routes.
 
 - `~/.ssh/config`, see `ssh-route/examples/ssh_config`
+- How routes race: `ssh-route/README.md`
 
 ## agent-stat
 

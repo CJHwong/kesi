@@ -74,6 +74,8 @@ python3 -m unittest discover -s claude-ollama/tests
 python3 -m unittest discover -s plugins/media/skills/transcribe-recording/tests
 python3 -m unittest discover -s plugins/agent-homes/skills/sync-codex-sessions/scripts -p 'test_*.py'
 python3 -m unittest discover -s plugins/kit/skills/babysit/scripts -p 'test_*.py'
+/usr/bin/python3 -m unittest discover -s my-tools/mosh-tailcat/tests
+/usr/bin/python3 -m unittest discover -s my-tools/ssh-route/tests
 ```
 
 A passing test is not proof. Run the changed tool or skill for real once, and

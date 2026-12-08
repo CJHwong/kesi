@@ -15,6 +15,32 @@ Rules for Claude Code, Codex, and any other agent that works in this repository.
   `~/.tmux.local.conf`, `~/.gitconfig.local`.
 - Do not commit or push until the owner reviews the change.
 
+### Public check before every commit and push
+
+The hook only catches patterns. Before each commit, and again before each push,
+read the staged diff (`git diff --cached`) and the commits to push
+(`git log -p origin/main..HEAD`). Check every added line against this list:
+
+1. **People.** No real names of coworkers, neighbours, family or friends. Fixtures
+   and examples use made-up names.
+2. **Work.** No employer, customer, internal tool, internal repo, ticket key or
+   internal URL.
+3. **Places and machines.** No host names, addresses or details that locate the
+   owner, a home or a building.
+4. **Real data.** No real transcripts, messages, emails, salaries, prices or account
+   data in skills, evals, fixtures or records. Replace them with made-up values.
+5. **Third-party content.** Copied text or code needs a license that allows it, with
+   its notice and source. If the copy is unchanged, link to the original instead.
+6. **Risky defaults.** A shared config must not turn off safety checks, such as
+   `bypassPermissions` or a skipped warning prompt.
+
+If a line fails, fix it before the commit. If the bad content is already in a commit,
+fix it in that commit too. Ask the owner before you rewrite pushed history. If the
+check needs a judgment you cannot make, stop and ask.
+
+Report the result of this check with each commit and each push: what you checked, and
+what you changed.
+
 ## Config packages are live
 
 `zsh/`, `tmux/`, `git/`, `helix/`, `ghostty/`, `lazygit/`, `snippets/*` and

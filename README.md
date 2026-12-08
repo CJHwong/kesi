@@ -12,46 +12,75 @@ Machine and work settings live elsewhere.
 | `plugins/` | Claude Code and Codex skills |
 | `claude-ollama/` | a shareable Claude Code profile for local Ollama models |
 
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "trebuchet ms, verdana, arial, sans-serif", "fontSize": "15px", "edgeLabelBackground": "#ffffff", "clusterBkg": "#f8fafc", "clusterBorder": "#e2e8f0"}, "flowchart": {"curve": "linear", "nodeSpacing": 18, "rankSpacing": 110, "padding": 12}}}%%
-flowchart LR
-  subgraph repo["kesi"]
-    direction TB
-    configs("zsh/ git/ vim/ ...")
-    snippets("snippets/")
-    tools("my-tools/")
-    plugins("plugins/")
-    ollama("claude-ollama/")
-  end
-  subgraph machine["your machine"]
-    direction TB
-    dotfiles("dotfiles in ~")
-    confd("~/.config/zsh/conf.d")
-    bin("~/.local/bin")
-    agents("Claude, Codex")
-    profile("~/.claude-ollama")
-  end
-  configs -->|stow| dotfiles
-  snippets -->|stow| confd
-  tools -->|stow| bin
-  plugins -->|marketplace| agents
-  ollama -->|install| profile
+How the tools wrap and connect, from my Mac to a remote machine.
 
-  classDef cfg fill:#dbeafe,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
-  classDef snip fill:#dcfce7,stroke:#22c55e,stroke-width:2px,color:#14532d
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "trebuchet ms, verdana, arial, sans-serif", "fontSize": "15px", "edgeLabelBackground": "#ffffff"}, "flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 50, "padding": 14}}}%%
+flowchart LR
+  subgraph mac["your Mac"]
+    direction TB
+    subgraph ghostty["Ghostty"]
+      shim("<b>zsh</b><br>ssh and mosh shims<br><i>helix, vim, lazygit,<br>mise, bun, rust ...</i>")
+    end
+    zed("Zed")
+  end
+  subgraph mine["my tools"]
+    panel("agent-stat<br>menu bar")
+    pipedesk("PipeDesk")
+    mt("mosh-tailcat<br><i>runs mosh-client</i>")
+    subgraph ssh["ssh"]
+      route("ssh-route<br><i>ProxyCommand</i>")
+    end
+  end
+  subgraph net["network"]
+    direction TB
+    tailcat("tailcat")
+    lan("LAN or jump host")
+  end
+  subgraph host["remote machine"]
+    direction TB
+    moshserver("mosh-server")
+    sshd("sshd")
+    subgraph tmux["tmux"]
+      agents("Claude Code, Codex<br><i>kesi plugins</i>")
+      sidebar("agent-stat sidebar")
+    end
+  end
+
+  shim -->|login| mt
+  panel -->|attach| mt
+  panel -->|events| ssh
+  pipedesk -->|port forwards| ssh
+  mt --> tailcat
+  route --> tailcat
+  route --> lan
+  tailcat --> moshserver
+  tailcat --> sshd
+  lan --> sshd
+  moshserver --> tmux
+  sshd --> tmux
+
+  classDef app fill:#dbeafe,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
+  classDef quiet fill:#ffffff,stroke:#93c5fd,stroke-width:1.5px,color:#1e3a8a
   classDef tool fill:#fef3c7,stroke:#f59e0b,stroke-width:2px,color:#78350f
-  classDef plug fill:#ede9fe,stroke:#8b5cf6,stroke-width:2px,color:#4c1d95
-  classDef oll fill:#fce7f3,stroke:#ec4899,stroke-width:2px,color:#831843
-  class configs,dotfiles cfg
-  class snippets,confd snip
-  class tools,bin tool
-  class plugins,agents plug
-  class ollama,profile oll
+  classDef netc fill:#dcfce7,stroke:#22c55e,stroke-width:2px,color:#14532d
+  classDef hostc fill:#fce7f3,stroke:#ec4899,stroke-width:2px,color:#831843
+  class shim app
+  class zed quiet
+  class panel,pipedesk,mt,route,sidebar tool
+  class tailcat,lan netc
+  class moshserver,sshd,agents hostc
+  style mac fill:#f8fafc,stroke:#cbd5e1
+  style mine fill:#fffdf5,stroke:#fcd34d,stroke-width:2px,color:#78350f
+  style net fill:#f8fafc,stroke:#cbd5e1
+  style host fill:#f8fafc,stroke:#cbd5e1
+  style ghostty fill:#eff6ff,stroke:#93c5fd,stroke-width:2px,color:#1e3a8a
+  style ssh fill:#fffbeb,stroke:#fcd34d,stroke-width:1.5px,color:#78350f
+  style tmux fill:#fdf2f8,stroke:#f9a8d4,stroke-width:2px,color:#831843
   linkStyle 0 stroke:#3b82f6,stroke-width:2px
-  linkStyle 1 stroke:#22c55e,stroke-width:2px
-  linkStyle 2 stroke:#f59e0b,stroke-width:2px
-  linkStyle 3 stroke:#8b5cf6,stroke-width:2px
-  linkStyle 4 stroke:#ec4899,stroke-width:2px
+  linkStyle 1,2,3,4,5,6 stroke:#f59e0b,stroke-width:2px
+  linkStyle 7,8,9 stroke:#22c55e,stroke-width:2px
+  linkStyle 10,11 stroke:#ec4899,stroke-width:2px
 ```
 
 ## Install

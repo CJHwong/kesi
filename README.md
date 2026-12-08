@@ -6,17 +6,44 @@ Machine and work settings live elsewhere.
 
 | Folder | Holds |
 |---|---|
-| `zsh/`, `tmux/`, `git/`, `helix/`, `ghostty/`, `lazygit/` | configs, linked into `~` |
+| `zsh/`, `tmux/`, `git/`, `vim/`, `helix/`, `zed/`, `ghostty/`, `lazygit/` | configs, linked into `~` |
 | `snippets/` | optional zsh setup, one tool per folder |
 | `my-tools/` | tools I wrote, and the setup my other tools need |
 | `plugins/` | Claude Code and Codex skills |
 | `claude-ollama/` | a shareable Claude Code profile for local Ollama models |
 
+```mermaid
+flowchart LR
+  subgraph repo["kesi"]
+    configs["zsh, tmux, git, vim, helix,<br>zed, ghostty, lazygit"]
+    snippets["snippets/"]
+    tools["my-tools/<br>mosh-tailcat, ssh-route"]
+    plugins["plugins/"]
+    ollama["claude-ollama/"]
+  end
+  subgraph machine["each machine"]
+    dotfiles["dotfiles in ~"]
+    confd["~/.config/zsh/conf.d"]
+    local["local files, not in the repo:<br>~/.zshrc.local, ~/.tmux.local.conf,<br>~/.gitconfig.local"]
+    bin["~/.local/bin"]
+    agents["Claude Code and Codex"]
+    profile["~/.claude-ollama"]
+  end
+  configs -- stow --> dotfiles
+  snippets -- stow --> confd
+  dotfiles -. loads .-> confd
+  dotfiles -. loads .-> local
+  tools -- stow --> bin
+  plugins -- "marketplace<br>CJHwong/kesi" --> agents
+  ollama -- install.sh --> profile
+  profile -- publish.sh --> ollama
+```
+
 ## Install
 
 ```sh
 cd kesi                     # .stowrc: target ~, no folding
-stow zsh tmux git helix ghostty lazygit
+stow zsh tmux git vim helix zed ghostty lazygit
 stow -d snippets mise rust pnpm      # the optional tools this machine uses
 stow -d my-tools mosh-tailcat ssh-route
 claude plugin marketplace add CJHwong/kesi

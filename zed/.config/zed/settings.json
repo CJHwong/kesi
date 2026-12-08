@@ -1,0 +1,75 @@
+// Zed settings
+//
+// For information on how to configure Zed, see the Zed
+// documentation: https://zed.dev/docs/configuring-zed
+//
+// To see all of Zed's default settings without changing your
+// custom settings, run `zed: open default settings` from the
+// command palette (cmd-shift-p / ctrl-shift-p)
+{
+  "diff_view_style": "unified",
+  "agent": {
+    "threads_sidebar": {
+      "auto_open": true
+    },
+    "favorite_models": [],
+    "model_parameters": []
+  },
+  "edit_predictions": {
+    "provider": "zed"
+  },
+  "disable_ai": true,
+  "cli_default_open_behavior": "new_window",
+  "project_panel": {
+    "dock": "left",
+    "auto_reveal_entries": true,
+    "auto_fold_dirs": true
+  },
+  "git": {
+    "inline_blame": {
+      "enabled": true
+    }
+  },
+  "preview_tabs": {
+    "enabled": false,
+    "enable_preview_from_file_finder": false
+  },
+  "tab_bar": {
+    "show": true
+  },
+  "search": {
+    "include_ignored": true
+  },
+  "multi_cursor_modifier": "alt",
+  "use_smartcase_search": true,
+  "sticky_scroll": {
+    "enabled": false
+  },
+  "minimap": {
+    "show": "never"
+  },
+  "current_line_highlight": "line",
+  "cursor_blink": true,
+  "reveal_if_open": true,
+  "confirm_quit": true,
+  "buffer_font_fallbacks": [
+    "Courier New",
+    "monospace"
+  ],
+  "buffer_font_family": "FuraMono Nerd Font",
+  "colorize_brackets": true,
+  "show_edit_predictions": false,
+  "wrap_guides": [
+    120
+  ],
+  "soft_wrap": "none",
+  "base_keymap": "JetBrains",
+  "icon_theme": "JetBrains Icons Dark",
+  "ui_font_size": 16,
+  "buffer_font_size": 14.0,
+  "theme": {
+    "mode": "dark",
+    "light": "Ayu Light",
+    "dark": "JetBrains New Dark",
+  },
+}

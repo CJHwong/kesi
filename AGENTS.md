@@ -43,7 +43,7 @@ what you changed.
 
 ## Config packages are live
 
-`zsh/`, `tmux/`, `git/`, `helix/`, `ghostty/`, `lazygit/`, `snippets/*` and
+`zsh/`, `tmux/`, `git/`, `vim/`, `helix/`, `zed/`, `ghostty/`, `lazygit/`, `snippets/*` and
 `my-tools/*` are GNU Stow packages. Each file is linked into `~`, so an edit here
 changes the running machine at once.
 

@@ -5,6 +5,32 @@ Tools I wrote. `mosh-tailcat` and `ssh-route` live here and link into
 repos. Each section names the setup a machine needs after the install. That
 setup holds private values, so only examples are here.
 
+How `ssh` and `mosh-tailcat` reach a host. ssh-route tries the routes in this order.
+
+```mermaid
+flowchart TB
+  subgraph client["client"]
+    ssh["ssh host"] --> route["ssh-route<br>(ProxyCommand)"]
+    mosh["mosh-tailcat alias"]
+    proxy["mosh-tailcat proxy"]
+    forwarder["tailcat forwarder<br>(one per host, shared)"]
+  end
+  hop["jump or relay host"]
+  subgraph host["host"]
+    listener["listener (tailcat serve)"]
+    sshd["sshd :22"]
+    relay["mosh-tailcat server<br>(UDP relay)"]
+    moshserver["mosh-server"]
+  end
+  route -- "1. direct, on the LAN" --> sshd
+  route -- "2. tailcat:alias" --> proxy --> forwarder
+  route -- "3. jump: or relay:" --> hop --> sshd
+  mosh -- "ssh login that starts mosh-server,<br>then mosh UDP in TCP frames" --> forwarder
+  forwarder == "tailcat" ==> listener
+  listener --> sshd
+  listener --> relay -- UDP --> moshserver
+```
+
 ## mosh-tailcat
 
 mosh over [tailcat](https://github.com/tailscale/tailcat), with tmux colours.

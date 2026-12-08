@@ -13,30 +13,52 @@ Machine and work settings live elsewhere.
 | `claude-ollama/` | a shareable Claude Code profile for local Ollama models |
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "trebuchet ms, verdana, arial, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "edgeLabelBackground": "#ffffff", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1", "titleColor": "#0f172a"}, "flowchart": {"curve": "basis", "nodeSpacing": 28, "rankSpacing": 90, "padding": 14}}}%%
 flowchart LR
-  subgraph repo["kesi"]
-    configs["zsh, tmux, git, vim, helix,<br>zed, ghostty, lazygit"]
-    snippets["snippets/"]
-    tools["my-tools/<br>mosh-tailcat, ssh-route"]
-    plugins["plugins/"]
-    ollama["claude-ollama/"]
+  subgraph repo["kesi repo"]
+    direction TB
+    configs("zsh, tmux, git, vim,<br>helix, zed, ghostty, lazygit")
+    snippets("snippets/")
+    tools("my-tools/<br>mosh-tailcat<br>ssh-route")
+    plugins("plugins/")
+    ollama("claude-ollama/")
   end
   subgraph machine["each machine"]
-    dotfiles["dotfiles in ~"]
-    confd["~/.config/zsh/conf.d"]
-    local["local files, not in the repo:<br>~/.zshrc.local, ~/.tmux.local.conf,<br>~/.gitconfig.local"]
-    bin["~/.local/bin"]
-    agents["Claude Code and Codex"]
-    profile["~/.claude-ollama"]
+    direction TB
+    dotfiles("dotfiles in ~")
+    confd("~/.config/zsh/conf.d<br><i>.zshrc loads it</i>")
+    bin("~/.local/bin")
+    agents("Claude Code and Codex")
+    profile("~/.claude-ollama")
+    local("~/.zshrc.local, ~/.tmux.local.conf,<br>~/.gitconfig.local<br><i>machine settings, not in the repo</i>")
   end
+
   configs -- stow --> dotfiles
   snippets -- stow --> confd
-  dotfiles -. loads .-> confd
-  dotfiles -. loads .-> local
   tools -- stow --> bin
-  plugins -- "marketplace<br>CJHwong/kesi" --> agents
+  plugins -- marketplace --> agents
   ollama -- install.sh --> profile
-  profile -- publish.sh --> ollama
+  profile -.->|publish.sh| ollama
+  dotfiles -.->|loads| local
+
+  classDef cfg fill:#dbeafe,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
+  classDef snip fill:#dcfce7,stroke:#22c55e,stroke-width:2px,color:#14532d
+  classDef tool fill:#fef3c7,stroke:#f59e0b,stroke-width:2px,color:#78350f
+  classDef plug fill:#ede9fe,stroke:#8b5cf6,stroke-width:2px,color:#4c1d95
+  classDef oll fill:#fce7f3,stroke:#ec4899,stroke-width:2px,color:#831843
+  classDef private fill:#f1f5f9,stroke:#94a3b8,stroke-width:2px,stroke-dasharray:5 4,color:#475569
+  class configs,dotfiles cfg
+  class snippets,confd snip
+  class tools,bin tool
+  class plugins,agents plug
+  class ollama,profile oll
+  class local private
+  linkStyle 0 stroke:#3b82f6,stroke-width:2px
+  linkStyle 1 stroke:#22c55e,stroke-width:2px
+  linkStyle 2 stroke:#f59e0b,stroke-width:2px
+  linkStyle 3 stroke:#8b5cf6,stroke-width:2px
+  linkStyle 4,5 stroke:#ec4899,stroke-width:2px
+  linkStyle 6 stroke:#94a3b8,stroke-width:1.5px
 ```
 
 ## Install

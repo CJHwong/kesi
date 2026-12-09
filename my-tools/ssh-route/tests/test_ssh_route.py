@@ -322,6 +322,9 @@ class RaceTest(unittest.TestCase):
 
 
     def test_unresolved_direct_route_ends_the_head_start(self):
+        # The banner comes 0.4 s after Python starts. On a loaded machine
+        # that passes the 0.5 s the other tests allow.
+        self.script.BANNER_TIMEOUT = dict(self.script.BANNER_TIMEOUT, tailcat=5)
         late, pid_file = self.pid_recorder("jump")
         slow_banner = python("import os, time; time.sleep(0.4); os.write(1, b'SSH-2.0-t\\r\\n'); time.sleep(30)")
         winner, _ = self.run_race({"direct": lambda: None, "tailcat": slow_banner, "jump": late})

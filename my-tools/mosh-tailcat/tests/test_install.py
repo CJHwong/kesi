@@ -271,10 +271,12 @@ class InstallTest(unittest.TestCase):
 
     def test_concurrent_installs_run_one_at_a_time(self):
         processes = [self.start_install(GOOD_KEY), self.start_install(GOOD_KEY)]
+        outputs = []
         for process in processes:
-            _, errors = process.communicate(timeout=120)
+            output, errors = process.communicate(timeout=120)
             self.assertEqual(process.returncode, 0, errors)
-        self.assertEqual(len(self.starts()), 1)
+            outputs.append((output, errors))
+        self.assertEqual(len(self.starts()), 1, outputs)
 
     def test_a_linked_service_file_stays_a_link(self):
         self.install(GOOD_KEY)

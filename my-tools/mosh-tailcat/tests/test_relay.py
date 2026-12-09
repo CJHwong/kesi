@@ -109,8 +109,11 @@ class ServerTest(unittest.TestCase):
         # The child of pty.fork() runs run_client() on a fake mosh-client that
         # sets raw mode and dies without cleanup, then reports the terminal.
         code = ("import importlib.machinery, os, sys, termios\n"
-                "loader = importlib.machinery.SourceFileLoader('m', %r)\n"
-                "m = loader.load_module()\n"
+                "import importlib.util\n"
+                "path = %r\n"
+                "spec = importlib.util.spec_from_file_location('m', path, loader=importlib.machinery.SourceFileLoader('m', path))\n"
+                "m = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(m)\n"
                 "before = termios.tcgetattr(0)\n"
                 "m.run_client([sys.executable, '-c', 'import os, tty; tty.setraw(0); os.kill(os.getpid(), 9)'], dict(os.environ))\n"
                 "after = termios.tcgetattr(0)\n"
@@ -136,7 +139,11 @@ class ServerTest(unittest.TestCase):
         # The child never reads its input and writes 2 MB. A blocking write of
         # the pasted 2 MB into its full input queue would stall both sides.
         code = ("import importlib.machinery, os, pty, sys\n"
-                "m = importlib.machinery.SourceFileLoader('m', %r).load_module()\n"
+                "import importlib.util\n"
+                "path = %r\n"
+                "spec = importlib.util.spec_from_file_location('m', path, loader=importlib.machinery.SourceFileLoader('m', path))\n"
+                "m = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(m)\n"
                 "pid, child = pty.fork()\n"
                 "if pid == 0:\n"
                 "    import tty; tty.setraw(0)\n"

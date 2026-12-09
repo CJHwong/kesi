@@ -95,12 +95,26 @@ The client log is `~/.cache/mosh-tailcat/client.log`. It records dials, dead str
 
 ## Limits
 
-- **TCP carries the datagrams.** One lost packet holds back the packets behind it until TCP resends it, so packet loss turns into delay, and mosh cannot skip stale state. On a clean path this costs little. See Measurements. The tailcat library can carry UDP (`DialUDPPort`, up to 1232 bytes per datagram), but the `tailcat` command serves UDP only for its perf test and has no UDP client. A UDP path needs a small Go program on both sides. A test of one is under Measurements. This package does not include it.
+- **TCP carries the datagrams.** One lost packet holds back the packets behind it until TCP resends it, so packet loss turns into delay, and mosh cannot skip stale state. On a clean path this costs little. See Measurements. The tailcat library can carry UDP (`DialUDPPort`, up to 1232 bytes per datagram), but the `tailcat` command serves UDP only for its perf test and as an exit node. Its client can send UDP through `tailcat socks`. A UDP path to mosh-server needs Go code on the host, or an upstream change. A test of one is under Measurements. This package does not include it.
 - `mosh-tailcat proxy` reaches the host's port 22 only.
-- When the shared forwarder dies, the session that notices first starts a new one. Another session probes it 5 seconds later, gets no answer, and replaces it too. The likely cause is that a new forwarder's first WireGuard handshake can take about 5 seconds more. The logs of the version before this one show the same double replacement. See the four-session results under Measurements.
+- A forwarder started during a listener restart is replaced only when it is 15 seconds old, so that recovery takes about 24 s.
+- The forwarder check proves that the tunnel reaches the host, not that the relay program runs. In a test with a real tailcat, a host that was gone, a port it did not serve, and a client key it refused each gave a timeout or a reset, so the forwarder was replaced. When the program behind the relay port failed, the probe got a clean end of stream, and `doctor` still says "transport answers". A new forwarder would not help there, so the forwarder is kept.
 - The aliases `server`, `doctor` and `proxy` collide with commands.
 - tmux in the session survives a network outage. A reboot of the host, or the end of mosh-server, ends the mosh session. tmux keeps its own sessions only while its server runs: in a test, a killed mosh-server left tmux running, and `mosh-tailcat <alias> -- tmux attach` found the pane still at work.
 - On macOS, launchd writes the listener's log, `~/Library/Logs/mosh-tailcat.err.log`, and nothing rotates it. Each relay keeps the newest half when the file passes 1 MB, in place, because launchd keeps writing to the same open file. A line that another relay writes during that moment can be lost. On Linux, journald limits the log.
+
+## Known gaps
+
+These are known and not fixed. Each needs a change bigger than its risk today.
+
+- **Installer locking and rollback.** `install.sh` locks with a directory and takes over a lock whose holder is gone. Not every combination is covered: a stopped service restored to stopped, systemd's enabled state, and a stale address file during a rollback.
+- **Process identity.** A forwarder is identified by its pid and its start time from `ps`. Between that check and the kill, the pid could in theory go to another process. Linux could close this with a pidfd. macOS has no pidfd.
+- **IPv6.** The relay host's resolver asks for IPv4 from the system resolver, and skips link-local IPv6 from mDNS, because mDNS gives no scope.
+- **Deadlines.** Each route, probe and dial has its own timeout. They do not share one deadline, so a slow step can use time a later step needed.
+- **Log retention.** Logs are trimmed when a forwarder is reused or a relay starts. A session that runs for weeks without either can grow its log.
+- **Diagnostics.** `doctor` cannot tell a relay program that fails from a working one (see Limits). It also cannot tell a forwarder that is still starting from one that is broken.
+- **Real-network tests.** Real NAT, DERP relays, and a listener restart under load are not measured.
+- **Native UDP.** See Limits and the datagram test under Measurements. The `tailcat` command serves UDP only for its perf test and as an exit node, so UDP needs Go code or an upstream change. Reconsider it when `tailcat serve` can pass UDP to a port, or when packet loss makes the gain worth the cost: at 5% loss the p95 echo was 47 ms over UDP against 150 ms over TCP.
 
 ## Troubleshooting
 
@@ -167,7 +181,8 @@ Startup until the remote command runs: 2.7 s warm. Cold, the first start took 3.
 
 The datagram test program uses the tailcat Go library v0.8.0. The client side gives mosh-client a local UDP port and sends each datagram with `DialUDPPort`. The host side takes the flow with `OnUDP` and passes it to mosh-server on `127.0.0.1`. Measured with it:
 
-- The largest mosh datagram, while the screen filled with random text, was 449 bytes. That is far below the 1232-byte limit.
+- The largest mosh datagram, while the screen filled with random text, was 449 bytes, because mosh compresses each update. A 200x60 paste of random text later sent datagrams of 1252 bytes from the client, over the 1232-byte limit: tailcat refused 7151 of them, and the session stopped echoing. Over IPv4, mosh makes datagrams up to 1252 bytes, and over IPv6 up to 1216. Running mosh over `::1` would fit, but that is not tested through tailcat.
+- Two copies of the test program with one client key, to one host, broke each other: 34 and 5 of 40 echoes were lost. A UDP path needs one process per host for all its sessions.
 - With 5% loss, its p95 matches direct mosh. A lost packet no longer holds back the ones behind it.
 - After a 10 s or 40 s blackhole, the session answered again in 0.7 to 3.7 s, in 4 runs.
 - A session idle for 150 s still echoed at once. The host closes a UDP flow after 2 minutes without traffic, and mosh's heartbeats keep it open.

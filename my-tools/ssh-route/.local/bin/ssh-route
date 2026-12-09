@@ -76,7 +76,7 @@ PUMP_BUFFER = 256 * 1024
 # connection, since this host cannot resolve the name itself. It must
 # run on any python3 there, so it uses nothing newer than Python 3.6.
 RELAY_SCRIPT = r'''
-import os, select, socket, struct, sys, threading, time
+import contextlib, os, select, socket, struct, sys, threading, time
 
 def encode_name(text):
     return b"".join(bytes([len(p)]) + p.encode() for p in text.split(".")) + b"\0"
@@ -224,36 +224,17 @@ def read_identification(connection, deadline):
             return None
         data += chunk
 
-def write_all(fd, data):
-    while data:
-        data = data[os.write(fd, data):]
-
 def relay(connection, data):
-    """Pass bytes both ways. The client's EOF half-closes the connection; the
-    server's EOF, or a reset on either side, ends the relay."""
-    try:
-        pass_bytes(connection, data)
-    except OSError:
-        pass
-
-def pass_bytes(connection, data):
-    write_all(1, data)
-    connection.settimeout(None)
-    sources = [0, connection]
-    while True:
-        for source in select.select(sources, [], [])[0]:
-            if source is connection:
-                chunk = connection.recv(65536)
-                if not chunk:
-                    return
-                write_all(1, chunk)
-                continue
-            chunk = os.read(0, 65536)
-            if chunk:
-                connection.sendall(chunk)
-                continue
+    """Pass bytes both ways over the connection, each direction until its own end."""
+    def end_input():
+        try:
             connection.shutdown(socket.SHUT_WR)
-            sources.remove(0)
+        except OSError:
+            pass  # the server is gone; its output still ends the relay
+    try:
+        pump_fds(connection.fileno(), connection.fileno(), end_input, data)
+    except OSError:
+        pass  # a failed socket, such as a timeout: the relay ends, as nc would
 
 def main():
     name, port = sys.argv[1].rstrip("."), sys.argv[2]
@@ -368,10 +349,11 @@ def build_command(kind, value, host, port):
 
 
 def relay_source():
-    """The relay script with the identification check it shares with this file."""
-    shared = "MAX_IDENTIFICATION = %d\nMAX_PREAMBLE_LINE = %d\nMAX_PREAMBLE = %d\n" % (
-        MAX_IDENTIFICATION, MAX_PREAMBLE_LINE, MAX_PREAMBLE)
-    return shared + inspect.getsource(scan_identification) + RELAY_SCRIPT
+    """The relay script with the identification check and the pump it shares with this file."""
+    shared = "MAX_IDENTIFICATION = %d\nMAX_PREAMBLE_LINE = %d\nMAX_PREAMBLE = %d\nPUMP_BUFFER = %d\n" % (
+        MAX_IDENTIFICATION, MAX_PREAMBLE_LINE, MAX_PREAMBLE, PUMP_BUFFER)
+    functions = (scan_identification, pump_fds, read_into, write_from)
+    return shared + "".join(inspect.getsource(function) + "\n" for function in functions) + RELAY_SCRIPT
 
 
 def scan_identification(data):
@@ -557,7 +539,13 @@ def race(contest, routes):
 
 
 def pump(child, banner, in_fd=0, out_fd=1):
-    """Copy bytes both ways until both directions end.
+    """Copy bytes both ways between ssh and the route's process."""
+    pump_fds(child.stdin.fileno(), child.stdout.fileno(), child.stdin.close, banner, in_fd, out_fd)
+
+
+def pump_fds(to_child, from_child, end_input, banner, in_fd=0, out_fd=1):
+    """Copy bytes both ways until both directions end. end_input() tells the
+    route that ssh's input has ended. The relay host runs this too.
 
     Every fd is non-blocking, and each direction holds at most PUMP_BUFFER
     bytes, so neither side can block the other. Each direction ends on its
@@ -566,14 +554,13 @@ def pump(child, banner, in_fd=0, out_fd=1):
     the route's output ends, ssh's output closes, and what ssh still sends
     still reaches the route.
     """
-    to_child, from_child = child.stdin.fileno(), child.stdout.fileno()
     fds = {in_fd, out_fd, to_child, from_child}
     saved = {fd: os.get_blocking(fd) for fd in fds}
     for fd in fds:
         os.set_blocking(fd, False)
     upstream, downstream = bytearray(), bytearray(banner)
     ssh_open = child_open = True
-    up_done = down_done = False
+    up_done = down_done = input_ended = False
     try:
         while not (up_done and down_done):
             readers = [fd for fd, wanted in ((in_fd, ssh_open and len(upstream) < PUMP_BUFFER and not up_done),
@@ -597,8 +584,9 @@ def pump(child, banner, in_fd=0, out_fd=1):
                 # ssh sees the end now, not when its input ends too.
                 with contextlib.suppress(OSError):
                     os.close(out_fd)
-            if up_done and not child.stdin.closed:
-                child.stdin.close()
+            if up_done and not input_ended:
+                input_ended = True
+                end_input()
     finally:
         for fd, blocking in saved.items():
             with contextlib.suppress(OSError):

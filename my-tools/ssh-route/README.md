@@ -45,7 +45,7 @@ A name can resolve to several addresses. The direct route tries them in order, a
 
 ## The byte pump
 
-Every descriptor is non-blocking, and each direction buffers at most 256 KB. A slow reader stops reading from the other side, so neither side can block the other, and memory stays bounded. Each direction ends on its own. When ssh closes its side, the route's input closes, and the route's last bytes still reach ssh. When the route's output ends, ssh's input closes, and ssh can still send.
+Every descriptor is non-blocking, and each direction buffers at most 256 KB. A slow reader stops reading from the other side, so neither side can block the other, and memory stays bounded. Each direction ends on its own. When ssh closes its side, the route's input closes, and the route's last bytes still reach ssh. When the route's output ends, ssh's input closes, and ssh can still send. The relay host runs the same pump between ssh's stream and the connection that sent the banner: the script it gets carries this code. After a reset from the server, the pump waits for ssh's side to close too, which ssh does when the route's output ends.
 
 ## The mDNS resolver
 

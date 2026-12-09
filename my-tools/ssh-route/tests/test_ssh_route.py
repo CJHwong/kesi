@@ -128,6 +128,91 @@ class SilentServer:
             connection.sendall(self.reply)
 
 
+class ScriptedServer:
+    """Sends an SSH banner, then hands each connection to a function in a thread."""
+
+    def __init__(self, handle):
+        self.listener = socket.socket()
+        # Small buffers, so the kernel cannot hold a whole transfer and hide
+        # a relay that stops reading. Accepted sockets inherit them.
+        for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            self.listener.setsockopt(socket.SOL_SOCKET, option, 16384)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.port = self.listener.getsockname()[1]
+        self.handle = handle
+        self.result = []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        connection, _ = self.listener.accept()
+        connection.sendall(b"SSH-2.0-scripted\r\n")
+        self.result.append(self.handle(connection))
+
+
+def read_all(connection):
+    received = 0
+    while True:
+        data = connection.recv(65536)
+        if not data:
+            return received
+        received += len(data)
+
+
+class RelayPumpTest(unittest.TestCase):
+    """The relay script, run as the relay host runs it, against a local server."""
+
+    def run_relay(self, server, upload, timeout=30):
+        self.addCleanup(server.listener.close)
+        remote = load_script().build_command("relay", "relay-host", "localhost", str(server.port))[0][-1]
+        relay = subprocess.Popen(["sh", "-c", remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        def send():
+            with contextlib.suppress(BrokenPipeError):
+                relay.stdin.write(upload)
+            relay.stdin.close()
+
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        timer = threading.Timer(timeout, relay.kill)
+        timer.start()
+        output = relay.stdout.read()
+        relay.wait()
+        timer.cancel()
+        sender.join(5)
+        return output, relay.returncode
+
+    def test_what_the_client_sends_after_the_server_half_closes_arrives(self):
+        def half_close_then_count(connection):
+            connection.shutdown(socket.SHUT_WR)
+            return read_all(connection)
+
+        server = ScriptedServer(half_close_then_count)
+        upload = os.urandom(1 << 20)
+        output, status = self.run_relay(server, upload)
+        self.assertEqual(output, b"SSH-2.0-scripted\r\n")
+        self.assertEqual(status, 0)
+        self.assertEqual(server.result, [len(upload)])
+
+    def test_both_directions_full_at_once_do_not_deadlock(self):
+        # The server writes 4 MB before it reads anything. A relay that blocks
+        # writing the client's bytes to it never reads, and both wait forever.
+        download = os.urandom(4 << 20)
+
+        def write_then_read(connection):
+            connection.sendall(download)
+            received = read_all(connection)
+            connection.close()
+            return received
+
+        server = ScriptedServer(write_then_read)
+        upload = os.urandom(4 << 20)
+        output, status = self.run_relay(server, upload)
+        self.assertEqual(output, b"SSH-2.0-scripted\r\n" + download)
+        self.assertEqual(server.result, [len(upload)])
+        self.assertEqual(status, 0)
+
+
 class RelayOpenTest(unittest.TestCase):
     """The relay keeps the first connection that sends an SSH banner."""
 

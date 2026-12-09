@@ -86,6 +86,11 @@ FORWARDER_PROBE_TIMEOUT = 5
 # replacement for this long, by any session: while the host is down, a new
 # forwarder fixes nothing. A forwarder that answers ends the wait.
 REPLACE_INTERVAL = 30
+# A forwarder this young is still starting: its first handshake can take as
+# long as a probe. Callers use it without a probe and never replace it.
+# Measured: a second session that probed a new forwarder replaced it 5s after
+# it started, in 5 of 5 runs with four sessions.
+STARTUP_GRACE = 15
 # Longer than a probe plus a start, so a waiting caller does not give up on
 # a lock holder that is only slow.
 LOCK_TIMEOUT = 40
@@ -696,6 +701,9 @@ def ensure_forwarder(host, address):
             pid, relay_port, ssh_port, running = recorded
             trim_forward_log(cache_path(key, "forward.log"))
             trim_forward_log(cache_path(host, "forward.log"))  # an older version's forwarder
+            if running[1] < STARTUP_GRACE:  # seconds since it started
+                record_forwarder(key, host, pid, relay_port, ssh_port, running[2])
+                return relay_port, ssh_port
             if transport_answers(relay_port):
                 note_replacement(key, answered=True)
                 record_forwarder(key, host, pid, relay_port, ssh_port, running[2])

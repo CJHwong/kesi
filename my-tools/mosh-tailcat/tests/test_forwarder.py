@@ -34,6 +34,7 @@ class FakeTailcatTest(unittest.TestCase):
         self.addCleanup(self.kill_fakes)
         self.script.FORWARDER_PROBE_TIMEOUT = 0.5
         self.script.FORWARDER_START_TIMEOUT = 5
+        self.script.STARTUP_GRACE = 0
 
     def starts(self):
         try:
@@ -128,11 +129,22 @@ class FakeTailcatTest(unittest.TestCase):
         self.script.ensure_forwarder("desk", ADDRESS)
         self.assertTrue(self.alive(self.starts()[-1]))
 
-    def test_young_forwarder_that_fails_is_replaced(self):
-        # After a listener restart, even a forwarder started a moment ago
-        # never reaches the new listener. Waiting for it would only fail.
+    def test_a_starting_forwarder_is_kept(self):
+        # Its first handshake can take as long as a probe. A second session
+        # that probed it then would replace a healthy forwarder.
+        self.script.STARTUP_GRACE = 60
+        first = self.script.ensure_forwarder("desk", ADDRESS)
+        self.flag("silent")
+        self.assertEqual(self.script.ensure_forwarder("desk", ADDRESS), first)
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_a_forwarder_that_fails_after_starting_is_replaced(self):
+        # After a listener restart the forwarder never reaches the new
+        # listener. Waiting for it would only fail.
+        self.script.STARTUP_GRACE = 1
         self.script.ensure_forwarder("desk", ADDRESS)
         self.flag("silent")
+        time.sleep(2.1)  # ps reports start times in whole seconds
         self.script.ensure_forwarder("desk", ADDRESS)
         self.assertEqual(len(self.starts()), 2)
         self.assertFalse(self.alive(self.starts()[0]))

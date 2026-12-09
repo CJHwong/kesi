@@ -107,3 +107,20 @@ and a macOS sandbox for agents.
 - PII hooks: copy `hooks-pii` to `~/.claude/hooks/pii`, and add its hooks to
   the Claude Code settings
 - Sandbox: links for `sb` and `~/my.sb`
+
+## gems.sh
+
+[CJHwong/gems.sh](https://github.com/CJHwong/gems.sh): prompt templates for a
+local Ollama model. It needs macOS.
+
+- `gems.yml` beside `gems.sh` holds the templates and the settings
+- `RESULT_VIEWER_APP="homo"` sends the result to homo
+- `./gems.sh -h` lists the templates and the models
+
+## homo
+
+[CJHwong/rs-homo](https://github.com/CJHwong/rs-homo): a native Markdown viewer
+for piped and streaming input. It needs macOS.
+
+- `brew install CJHwong/tap/homo`, or build with `cargo install --path .`
+- Preferences stay in macOS UserDefaults for the app `homo`

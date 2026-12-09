@@ -81,13 +81,13 @@ class CommandTest(unittest.TestCase):
         command = self.script.build_command("jump", "bastion", "desk.local", "22")[0]
         self.assertIn("desk.local:22", command)
 
-    def test_relay_needs_no_base64_command(self):
+    def test_relay_needs_no_base64_or_nc(self):
         # macOS 12 and older have "base64 -D", not "-d". The relay host must
-        # need nothing but python3 and nc.
+        # need nothing but python3, and the relay uses one connection.
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
         for name, body in (("base64", "echo 'base64: invalid option -- d' >&2; exit 64"),
-                           ("nc", 'echo "nc $*"')):
+                           ("nc", "echo 'nc must not run' >&2; exit 64")):
             path = os.path.join(folder, name)
             with open(path, "w") as stub:
                 stub.write("#!/bin/sh\n%s\n" % body)
@@ -95,18 +95,95 @@ class CommandTest(unittest.TestCase):
         server = EchoServer()
         self.addCleanup(server.listener.close)
         remote = self.script.build_command("relay", "relay-host", "localhost", str(server.port))[0][-1]
-        result = subprocess.run(["sh", "-c", remote], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                env=dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"]), timeout=20)
-        self.assertEqual(result.stdout.strip(), "nc 127.0.0.1 %d" % server.port, result.stderr)
+        result = subprocess.run(["sh", "-c", remote], input=b"hello\n", stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"]),
+                                timeout=20)
+        self.assertEqual(result.stdout, b"SSH-2.0-echo\r\nhello\n", result.stderr)
+        self.assertEqual(server.accepts, 1)
 
-    def test_relay_skips_an_address_that_takes_no_connection(self):
-        namespace = {}
-        exec(self.script.MDNS_RESOLVER, namespace)
-        server = EchoServer()
+
+def relay_namespace(script):
+    namespace = {}
+    exec(script.relay_source(), namespace)
+    return namespace
+
+
+class SilentServer:
+    """Takes connections and sends nothing, or the given bytes."""
+
+    def __init__(self, reply=b""):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.reply = reply
+        self.held = []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            self.held.append(connection)
+            connection.sendall(self.reply)
+
+
+class RelayOpenTest(unittest.TestCase):
+    """The relay keeps the first connection that sends an SSH banner."""
+
+    def setUp(self):
+        self.open_ssh = relay_namespace(load_script())["open_ssh"]
+        self.good = EchoServer()
+        self.addCleanup(self.good.listener.close)
+
+    def server(self, reply=b""):
+        server = SilentServer(reply)
         self.addCleanup(server.listener.close)
+        return server
+
+    def test_an_address_that_sends_no_banner_is_skipped(self):
+        silent = self.server()
+        connection, data = self.open_ssh([("127.0.0.1", silent.port), ("127.0.0.1", self.good.port)], 0.5, 5)
+        self.addCleanup(connection.close)
+        self.assertEqual(data, b"SSH-2.0-echo\r\n")
+        self.assertEqual(self.good.accepts, 1)
+
+    def test_an_address_with_a_bad_banner_is_skipped(self):
+        bad = self.server(b"SSH-1.5-old\r\n")
+        connection, data = self.open_ssh([("127.0.0.1", bad.port), ("127.0.0.1", self.good.port)], 2, 5)
+        self.addCleanup(connection.close)
+        self.assertEqual(data, b"SSH-2.0-echo\r\n")
+
+    def test_an_address_that_refuses_is_skipped(self):
         # 192.0.2.1 is TEST-NET-1: nothing answers there.
-        self.assertEqual(namespace["reachable"](["192.0.2.1", "127.0.0.1"], str(server.port), 0.5), "127.0.0.1")
-        self.assertIsNone(namespace["reachable"](["192.0.2.1"], str(server.port), 0.5))
+        connection, data = self.open_ssh([("192.0.2.1", 22), ("127.0.0.1", self.good.port)], 0.5, 5)
+        self.addCleanup(connection.close)
+        self.assertEqual(data, b"SSH-2.0-echo\r\n")
+
+    def test_bytes_after_the_banner_are_kept(self):
+        eager = self.server(b"SSH-2.0-eager\r\n\x00\x00\x01\x0ckex")
+        connection, data = self.open_ssh([("127.0.0.1", eager.port)], 2, 5)
+        self.addCleanup(connection.close)
+        self.assertEqual(data, b"SSH-2.0-eager\r\n\x00\x00\x01\x0ckex")
+
+    def test_a_repeated_address_is_tried_once(self):
+        # getaddrinfo with no socket type lists each address once per type.
+        silent = self.server()
+        targets = [("127.0.0.1", silent.port)] * 3 + [("127.0.0.1", self.good.port)]
+        connection, data = self.open_ssh(targets, 1, 2.5)
+        self.addCleanup(connection.close)
+        self.assertEqual(data, b"SSH-2.0-echo\r\n")
+
+    def test_the_system_resolver_lists_each_address_once(self):
+        resolve = relay_namespace(load_script())["resolve_with_system"]
+        self.assertEqual(resolve("localhost", 2), ["127.0.0.1"])
+
+    def test_the_overall_deadline_ends_the_search(self):
+        silent = [self.server() for _ in range(3)]
+        began = time.monotonic()
+        connection, data = self.open_ssh([("127.0.0.1", server.port) for server in silent], 3, 1)
+        self.assertIsNone(connection)
+        self.assertLess(time.monotonic() - began, 2)
 
 
 class IdentificationTest(unittest.TestCase):
@@ -379,6 +456,7 @@ class EchoServer:
     def __init__(self):
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
+        self.accepts = 0
         threading.Thread(target=self.serve, daemon=True).start()
 
     def serve(self):
@@ -387,6 +465,7 @@ class EchoServer:
                 connection, _ = self.listener.accept()
             except OSError:
                 return
+            self.accepts += 1
             threading.Thread(target=self.echo, args=(connection,), daemon=True).start()
 
     @staticmethod
@@ -494,7 +573,7 @@ class ResolverTest(unittest.TestCase):
 
     def setUp(self):
         namespace = {"__name__": "resolver"}
-        exec(load_script().MDNS_RESOLVER, namespace)
+        exec(load_script().relay_source(), namespace)
         self.parse = namespace["parse_addresses"]
 
     def test_a_record(self):

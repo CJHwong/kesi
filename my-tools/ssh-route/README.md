@@ -15,7 +15,7 @@ See `examples/ssh_config`.
 | direct (always first) | `nc <address> <port>` after a local name lookup, for each address in turn | 3s for all addresses together |
 | `tailcat:<alias>` | `mosh-tailcat proxy <alias>`, the alias's shared forwarder. Port 22 only. | 10s |
 | `jump:<alias>` | `ssh -W <host>:<port> <alias>` | 15s |
-| `relay:<alias>` | on the alias, a small Python resolver finds the `.local` name over mDNS, then runs `nc` | 10s |
+| `relay:<alias>` | on the alias, a small Python script finds the `.local` name over mDNS and connects to it | 10s |
 
 ## How a route wins
 
@@ -41,7 +41,7 @@ Jump and relay routes both pass the chain and an inside-a-jump mark to the ssh t
 
 ## Addresses
 
-A name can resolve to several addresses. The direct route tries them in order, and each gets an equal share of the time left. One that fails at once passes its time on. A link-local IPv6 address keeps its scope (`fe80::1%en0`), so `nc` can use it. The relay's resolver connects to each address it finds and gives `nc` the first one that takes the connection.
+A name can resolve to several addresses. The direct route tries them in order, and each gets an equal share of the time left. One that fails at once passes its time on. A link-local IPv6 address keeps its scope (`fe80::1%en0`), so `nc` can use it. The relay script tries each address it finds, at most 3 seconds each and 8 seconds in all, and keeps the first connection that sends an SSH identification line. It passes bytes over that same connection, so the connection it checked is the one ssh gets.
 
 ## The byte pump
 
@@ -49,7 +49,7 @@ Every descriptor is non-blocking, and each direction buffers at most 256 KB. A s
 
 ## The mDNS resolver
 
-On the relay host it first asks the system resolver (Avahi or nss-mdns, if present) for 1 second. Then it asks the LAN for A and AAAA records for 5 seconds. It checks every packet boundary, follows compression pointers with a limit, takes only answers whose owner is the asked name, and ignores link-local IPv6, because mDNS gives no scope for it. It runs on Python 3.6 or later, and the relay host needs nothing else but `nc`: python3 decodes the resolver itself.
+On the relay host it first asks the system resolver (Avahi or nss-mdns, if present) for 1 second. Then it asks the LAN for A and AAAA records for 5 seconds. It checks every packet boundary, follows compression pointers with a limit, takes only answers whose owner is the asked name, and ignores link-local IPv6, because mDNS gives no scope for it. It runs on Python 3.6 or later, and the relay host needs nothing else: python3 decodes the script itself.
 
 ## Tests
 

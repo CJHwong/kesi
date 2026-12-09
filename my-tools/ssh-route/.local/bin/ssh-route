@@ -7,7 +7,8 @@ The direct LAN route always goes first. Then the listed routes, in order:
   tailcat:<alias>     mosh-tailcat proxy: the alias's shared tailcat forwarder
                       (it reaches the host's port 22 only)
   jump:<ssh_alias>    ssh -W through another configured host
-  relay:<ssh_alias>   resolve the .local name over mDNS on that host, then nc
+  relay:<ssh_alias>   resolve the .local name over mDNS on that host, and connect
+                      from there
 
 Set it as a host's ProxyCommand. See examples/ssh_config in this package.
 
@@ -26,6 +27,7 @@ The whole attempt ends after OVERALL_TIMEOUT seconds.
 """
 import base64
 import contextlib
+import inspect
 import os
 import queue
 import re
@@ -70,10 +72,11 @@ MAX_PREAMBLE = 8192
 # its source, so a slow reader slows the writer instead of filling memory.
 PUMP_BUFFER = 256 * 1024
 
-# Runs on the relay host, which cannot resolve .local names itself. It must
+# Runs on the relay host, which resolves the .local name and carries the
+# connection, since this host cannot resolve the name itself. It must
 # run on any python3 there, so it uses nothing newer than Python 3.6.
-MDNS_RESOLVER = r'''
-import os, socket, struct, sys, threading, time
+RELAY_SCRIPT = r'''
+import os, select, socket, struct, sys, threading, time
 
 def encode_name(text):
     return b"".join(bytes([len(p)]) + p.encode() for p in text.split(".")) + b"\0"
@@ -148,7 +151,9 @@ def resolve_with_system(name, timeout):
     found = []
     def lookup():
         try:
-            found.extend(result[4][0] for result in socket.getaddrinfo(name, None, socket.AF_INET))
+            for result in socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM):
+                if result[4][0] not in found:
+                    found.append(result[4][0])
         except OSError:
             pass
     worker = threading.Thread(target=lookup)
@@ -178,15 +183,77 @@ def resolve_with_mdns(name, timeout):
                 return addresses
     return []
 
-def reachable(addresses, port, timeout):
-    """The first address that takes a connection, so nc does not get one that fails."""
-    for address in addresses:
+def open_ssh(targets, per_address, overall):
+    """The first connection whose server sends an SSH identification line, and
+    every byte read from it; (None, b"") if none does in time. One connection
+    per address: the one that answered is the one ssh gets."""
+    deadline = time.monotonic() + overall
+    tried = set()
+    for address, port in targets:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        if (address, port) in tried:
+            continue
+        tried.add((address, port))
         try:
-            socket.create_connection((address, int(port)), timeout).close()
-            return address
+            connection = socket.create_connection((address, int(port)), min(per_address, left))
         except OSError:
             continue
-    return None
+        data = read_identification(connection, min(time.monotonic() + per_address, deadline))
+        if data is not None:
+            return connection, data
+        connection.close()
+    return None, b""
+
+def read_identification(connection, deadline):
+    data = b""
+    while True:
+        state = scan_identification(data)[0]
+        if state == "ok":
+            return data
+        left = deadline - time.monotonic()
+        if state == "bad" or left <= 0:
+            return None
+        connection.settimeout(left)
+        try:
+            chunk = connection.recv(65536)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        data += chunk
+
+def write_all(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+def relay(connection, data):
+    """Pass bytes both ways. The client's EOF half-closes the connection; the
+    server's EOF, or a reset on either side, ends the relay."""
+    try:
+        pass_bytes(connection, data)
+    except OSError:
+        pass
+
+def pass_bytes(connection, data):
+    write_all(1, data)
+    connection.settimeout(None)
+    sources = [0, connection]
+    while True:
+        for source in select.select(sources, [], [])[0]:
+            if source is connection:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    return
+                write_all(1, chunk)
+                continue
+            chunk = os.read(0, 65536)
+            if chunk:
+                connection.sendall(chunk)
+                continue
+            connection.shutdown(socket.SHUT_WR)
+            sources.remove(0)
 
 def main():
     name, port = sys.argv[1].rstrip("."), sys.argv[2]
@@ -194,11 +261,11 @@ def main():
     if not addresses:
         sys.stderr.write("ssh-route: no mDNS answer for %s on relay\n" % name)
         sys.exit(1)
-    address = reachable(addresses, port, 3)
-    if address is None:
-        sys.stderr.write("ssh-route: no address of %s takes a connection on relay\n" % name)
+    connection, data = open_ssh([(address, port) for address in addresses], 3, 8)
+    if connection is None:
+        sys.stderr.write("ssh-route: no address of %s sends an SSH banner on relay\n" % name)
         sys.exit(1)
-    os.execvp("nc", ["nc", address, port])
+    relay(connection, data)
 
 if __name__ == "__main__":
     main()
@@ -291,13 +358,20 @@ def build_command(kind, value, host, port):
         target = "[%s]:%s" % (host, port) if ":" in host else "%s:%s" % (host, port)
         return [["ssh", "-o", "ClearAllForwardings=yes", "-o", "RequestTTY=no", "-W", target, "--", value]]
     if kind == "relay":
-        encoded = base64.b64encode(MDNS_RESOLVER.encode()).decode()
+        encoded = base64.b64encode(relay_source().encode()).decode()
         # python3 decodes its own source: the base64 command spells its
         # decode flag -D on macOS 12 and older, -d elsewhere.
         remote = "python3 -c 'import base64; exec(base64.b64decode(\"%s\"))' %s %s" % (
             encoded, shlex.quote(host), shlex.quote(port))
         return [["ssh", "-T", "-o", "ClearAllForwardings=yes", "--", value, remote]]
     raise RouteError("unknown route type '%s'" % kind)
+
+
+def relay_source():
+    """The relay script with the identification check it shares with this file."""
+    shared = "MAX_IDENTIFICATION = %d\nMAX_PREAMBLE_LINE = %d\nMAX_PREAMBLE = %d\n" % (
+        MAX_IDENTIFICATION, MAX_PREAMBLE_LINE, MAX_PREAMBLE)
+    return shared + inspect.getsource(scan_identification) + RELAY_SCRIPT
 
 
 def scan_identification(data):

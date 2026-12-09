@@ -24,6 +24,7 @@ A stream is dialing, live or dead. The link never blocks on a dead one.
 - A dead stream closes once, and its late packets are dropped. One packet that was already on its way can still reach mosh-client, which drops it as old. The dialer makes a new stream at once, then waits 1, 2, 4 seconds and so on, up to 15 seconds, with a random part. It keeps dialing after any number of failures.
 - A stream that ends after a newer one replaced it does not count as a failure.
 - While no stream is live, packets from mosh-client are dropped, not queued. mosh sends its current state again, so an old packet would only add lag.
+- A new session starts mosh-client only after the first dial has ended, at most 10 seconds later. Its first packet then finds a live stream. If that packet is dropped, mosh-client shows "Nothing received from server" and sends again only after about 3 seconds. Measured on a real host: the prompt came after 4.6 s with the banner before this change, and after 1.7 to 2.0 s with no banner after it.
 - The local UDP port never changes. The new stream reaches a new relay with a new source port, and mosh-server roams to it, because mosh trusts its key, not the address. Neither mosh-client nor mosh-server restarts.
 
 ### The shared forwarder
@@ -169,7 +170,13 @@ The datagram test program uses the tailcat Go library v0.8.0. The client side gi
 - A session idle for 150 s still echoed at once. The host closes a UDP flow after 2 minutes without traffic, and mosh's heartbeats keep it open.
 - Right after a 40 s blackhole, one new client failed its dial, which gave up after 10 s. The test program dials once and does not retry.
 
-Not measured, for this version and the test program: real DERP relays, real NAT, a real network switch on a laptop, and a listener restart under the test program.
+On a home LAN with two macOS listeners, from a macOS client:
+
+- tailcat chose a direct path to each host's LAN address, with no DERP relay.
+- Startup took 1.8 to 2.2 s, once 6.0 s, with no "Nothing received" banner in 8 logins. Echo latency was 28 to 32 ms.
+- A session started on another network kept working after the client joined the LAN. It needed no new stream.
+
+Not measured, for this version and the test program: real DERP relays, real NAT, and a listener restart under the test program.
 
 ## Tests
 

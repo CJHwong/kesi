@@ -73,6 +73,8 @@ MOSH_PORTS = (60001, 60999)
 REDIAL_INTERVAL = 1.0
 REDIAL_MAX_INTERVAL = 15.0
 DIAL_TIMEOUT = 5
+# How long a new session waits for its first stream before mosh-client starts.
+FIRST_DIAL_WAIT = 10
 FORWARDER_START_TIMEOUT = 15
 # A warm forwarder answers a probe in about 0.1s, a cold one in 2s. A dead
 # transport never answers: measured, both ports hang after the listener
@@ -786,6 +788,8 @@ class TailcatLink:
         self.closed = False
         self.condition = threading.Condition()
         self.closing = threading.Event()
+        # Set when the first dial has ended, with a live stream or not.
+        self.first_dial = threading.Event()
         self.threads = []
         # Dials that failed, or gave a stream that never answered, in a row.
         self.failures = 0
@@ -840,12 +844,14 @@ class TailcatLink:
             stream = self.dial()
             if stream is None:
                 self.failures += 1
+                self.first_dial.set()
                 continue
             with self.condition:
                 if self.closed:
                     stream.close()
                     return
                 self.stream = stream
+            self.first_dial.set()
             self.spawn(self.receive_from_stream, "stream-%d" % stream.number, stream)
 
     def redial_delay(self):
@@ -1160,6 +1166,11 @@ def run_session(host, address, remote_port, key, colours):
     """Relay through tailcat while mosh-client runs. Return its exit code."""
     link = TailcatLink(host, address, remote_port)
     link.start()
+    # The link drops packets while no stream is live. If mosh-client's first
+    # packet is dropped, it sends again only after about 3 seconds, and shows
+    # "Nothing received from server" until then. Measured: 3.0s. If the dial
+    # fails, mosh-client starts anyway and the link keeps dialing.
+    link.first_dial.wait(FIRST_DIAL_WAIT)
     log("session: remote port %d, local port %d" % (remote_port, link.local_port))
     argv = ["mosh-client", "127.0.0.1", str(link.local_port)]
     env = dict(os.environ, MOSH_KEY=key)

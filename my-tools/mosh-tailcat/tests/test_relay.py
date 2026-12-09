@@ -293,6 +293,25 @@ class LinkTest(unittest.TestCase):
                 continue
         return False
 
+    def test_the_first_packet_after_the_first_dial_gets_through(self):
+        # mosh-client starts once the first dial has ended. Its first packet
+        # must not be dropped: it would send again only after about 3 seconds.
+        link = self.start_link(FakeForwarder())
+        self.assertTrue(link.first_dial.wait(5))
+        self.mosh_client.sendto(b"first", ("127.0.0.1", link.local_port))
+        self.mosh_client.settimeout(2)
+        self.assertEqual(self.mosh_client.recv(100), b"first")
+
+    def test_a_failed_first_dial_does_not_hold_the_session(self):
+        def down(host, address):
+            raise self.script.ForwarderError("the host is down")
+        self.script.ensure_forwarder = down
+        link = self.script.TailcatLink("host", "address", 60001)
+        link.start()
+        self.addCleanup(link.close)
+        self.assertTrue(link.first_dial.wait(5))
+        self.assertIsNone(link.stream)
+
     def test_recovers_after_failed_forwarder_start(self):
         forwarder = FakeForwarder()
         self.addCleanup(forwarder.close)

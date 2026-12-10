@@ -64,6 +64,7 @@ def main():
     parser.add_argument("--min-text", type=int, default=200)
     parser.add_argument("--preview-chars", type=int, default=3000)
     args = parser.parse_args()
+    os.umask(0o077)
 
     with open(args.scrape_results) as f:
         scrape_results = json.load(f)

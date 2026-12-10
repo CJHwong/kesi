@@ -8,7 +8,7 @@ The skill includes Python scripts under `scripts/` for the code-heavy phases. Th
 
 | Script | Phase | What it does |
 |--------|-------|-------------|
-| `scripts/scrape.py` | 4 | Parallel curl scraping. `python3 scripts/scrape.py candidates.json --output-dir /tmp/scraped --workers 20 --timeout 10` |
+| `scripts/scrape.py` | 4 | Parallel curl scraping. `python3 scripts/scrape.py "$workdir/candidates.json" --output-dir "$workdir/scraped" --workers 20 --timeout 10` |
 | `scripts/extract_text.py` | 5 | HTML-to-text + batch prep. `python3 scripts/extract_text.py scrape-results.json candidates.json --batch-size 20` |
 | `scripts/write_vault.py` | 7 | Merge results + write notes. `python3 scripts/write_vault.py ~/Obsidian/Insights results-1.json results-2.json` |
 | `scripts/restructure.py` | 8 | Audit folders + find problems. `python3 scripts/restructure.py ~/Obsidian/Insights --audit-only` |
@@ -21,17 +21,21 @@ This is the only phase that's source-specific. Ask the user what to process, det
 
 ### How It Works
 
+Create a private directory with `mktemp -d "${TMPDIR:-/tmp}/distill.XXXXXXXX"`. Save the absolute path as
+`workdir` for every phase and worker. Set `umask 077` before writing intermediate files.
+On completion or failure, remove this run's files and directory after workers exit.
+
 1. Check `.distill-state.yaml` in the vault. If it exists, use the saved source config.
 2. If first run, ask the user: "What do you want to process? Browser history, a bookmark export, a URL list?"
 3. If they say "browser" or "my bookmarks," auto-detect installed browsers by checking profile paths (see `references/browser-schemas.md`). List what's found, ask which one.
 4. Extract URLs using the appropriate adapter.
-5. Output: a JSON array of `{url, title, source, date}` saved to `/tmp/distill-workdir/candidates.json`.
+5. Output: a JSON array of `{url, title, source, date}` saved to `$workdir/candidates.json`.
 
 ### Browser Sources (SQLite)
 
 For any browser source, the flow is:
 1. Find the profile directory (see `references/browser-schemas.md` for paths)
-2. Copy DB files to `/tmp/distill-workdir/` (WAL copy strategy varies by browser)
+2. Copy DB files to `$workdir/` (WAL copy strategy varies by browser)
 3. Run the appropriate SQL queries for bookmarks and history
 4. **Timestamps differ per browser** - Firefox uses microseconds since Unix epoch, Chromium uses microseconds since 1601, Safari uses seconds since 2001. See `references/browser-schemas.md` for conversion formulas.
 
@@ -136,11 +140,12 @@ WebFetch through LLM agents is unreliable at scale (agents timeout, die mid-scra
 
 ```python
 import subprocess, hashlib
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
-def scrape_url(url):
+def scrape_url(url, workdir):
     url_hash = hashlib.md5(url.encode()).hexdigest()[:12]
-    outfile = f"/tmp/distill-workdir/scraped/{url_hash}.txt"
+    outfile = Path(workdir) / "scraped" / f"{url_hash}.txt"
     subprocess.run(
         ["curl", "-sL", "-m", "10", "-A", "Mozilla/5.0", "-o", outfile, "-w", "%{http_code}", url],
         capture_output=True, text=True, timeout=15
@@ -149,7 +154,7 @@ def scrape_url(url):
 
 # 20 parallel workers, 10-second timeout, no retries
 with ThreadPoolExecutor(max_workers=20) as executor:
-    futures = {executor.submit(scrape_url, url): url for url in candidates}
+    futures = {executor.submit(scrape_url, url, workdir): url for url in candidates}
 ```
 
 ### Performance

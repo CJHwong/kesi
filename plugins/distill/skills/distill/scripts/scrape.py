@@ -4,7 +4,7 @@ Scrape URLs with parallel curl workers.
 No LLM tokens. No WebFetch. Just HTTP requests.
 
 Usage:
-    python3 scrape.py <candidates.json> [--output-dir /tmp/scraped] [--workers 20] [--timeout 10]
+    python3 scrape.py <candidates.json> [--output-dir PATH] [--workers 20] [--timeout 10]
 
 Input: JSON array of objects with at least {"url": "..."}
 Output: One file per URL in output-dir, named by MD5 hash of URL.
@@ -16,6 +16,8 @@ import subprocess
 import os
 import hashlib
 import argparse
+import stat
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
@@ -57,14 +59,27 @@ def scrape_url(url, output_dir, timeout):
 def main():
     parser = argparse.ArgumentParser(description="Scrape URLs with parallel curl")
     parser.add_argument("candidates", help="JSON file with URL candidates")
-    parser.add_argument("--output-dir", default="/tmp/distill-workdir/scraped")
+    parser.add_argument("--output-dir", help="Output directory inside a private run directory")
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--timeout", type=int, default=10)
     args = parser.parse_args()
+    os.umask(0o077)
 
     with open(args.candidates) as f:
         candidates = json.load(f)
 
+    if args.output_dir is None:
+        args.output_dir = os.path.join(tempfile.mkdtemp(prefix="distill-"), "scraped")
+    args.output_dir = os.path.abspath(args.output_dir)
+    run_dir = os.path.dirname(args.output_dir)
+    try:
+        directory = os.stat(run_dir, follow_symlinks=False)
+    except OSError as error:
+        parser.error(f"Cannot open the run directory: {error}")
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
+        parser.error("The run directory must be owner-only")
+    if os.path.islink(args.output_dir):
+        parser.error("The output directory must not be a symbolic link")
     os.makedirs(args.output_dir, exist_ok=True)
 
     urls = [c["url"] for c in candidates if "url" in c]

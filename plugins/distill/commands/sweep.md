@@ -28,13 +28,18 @@ Read these before starting:
 
 ### Phase 1: Identify Source + Extract
 
+Create a private directory for this run with `mktemp -d "${TMPDIR:-/tmp}/distill.XXXXXXXX"`.
+Save its absolute path as `workdir` and give each worker that same path.
+Set `umask 077` in each shell that writes intermediate files.
+On completion or failure, remove this run's files and directory after workers exit.
+
 1. Read `.distill-state.yaml` from the vault (path from `$1` or current dir). If it exists, use saved source config and skip to step 3.
 2. **First run (no state file):** Use `AskUserQuestion` to gather:
    - **Source:** What data source to process. Auto-detect installed browsers by checking profile paths from `references/browser-schemas.md`. Present all detected options plus file-based options (bookmark HTML, CSV export, URL list, Pocket/Raindrop/Instapaper export).
    - **Vault path:** Where to write the Obsidian notes (if not provided as `$1`).
-3. For browser sources: copy DB files to `/tmp/distill-workdir/`, query bookmarks + history using the appropriate schema. Mind the timestamp format differences per browser.
+3. For browser sources: copy DB files to `$workdir/`, query bookmarks + history using the appropriate schema. Mind the timestamp format differences per browser.
 4. For file sources: read the provided file (HTML bookmarks, CSV export, URL list, JSON export).
-5. Output: `/tmp/distill-workdir/candidates.json` as normalized `[{url, title, source, date}]`.
+5. Output: `$workdir/candidates.json` as normalized `[{url, title, source, date}]`.
 6. Deduplicate by normalized URL against existing vault notes.
 
 ### Phase 2: Domain Triage
@@ -53,22 +58,22 @@ Read these before starting:
 
 ### Phase 4: Scrape
 
-14. Use the scrape script: `python3 scripts/scrape.py` with the candidate URLs.
+14. Run `python3 scripts/scrape.py "$workdir/candidates.json" --output-dir "$workdir/scraped"`.
     - 20 parallel curl workers, 10-second timeout, no retries
-    - Output: one file per URL in `/tmp/distill-workdir/scraped/`
+    - Output: one file per URL in `$workdir/scraped/`
     - Zero LLM tokens
 
 ### Phase 5: Extract Text
 
-15. Use the text extraction script: `python3 scripts/extract_text.py`
+15. Run `python3 scripts/extract_text.py "$workdir/scrape-results.json" "$workdir/candidates.json"`.
     - Strips HTML, filters <200 char pages
-    - Outputs JSON batches of 20 articles in `/tmp/distill-workdir/classify-batch-{N}.json`
+    - Outputs JSON batches of 20 articles in `$workdir/classify-batch-{N}.json`
 
 ### Phase 6: Classify
 
 16. Spawn **sonnet** agents to classify batches. Max 10 batches per agent.
     - Each agent reads batch JSONs, classifies per `classification.md`
-    - Writes results to `/tmp/distill-workdir/results-{name}.json`
+    - Writes results to `$workdir/results-{name}.json`
     - **Must write after every batch** (incremental saves)
 17. Wait for all agents to complete. Collect results.
 18. Sanity check: insight rate should be 10-20%.

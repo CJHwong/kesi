@@ -167,6 +167,119 @@ class Profiles(unittest.TestCase):
         self.run_sync("publish", Answers())
         self.assertEqual(self.kesi(), {"model": "x", "env": {"A": "1"}})
 
+    def test_private_overrides_stay_in_profile_after_install(self):
+        safe = {"permissions": {"defaultMode": "auto", "allow": []}, "model": "x"}
+        self.write_kesi(safe)
+        self.run_sync("install")
+        live = self.live()
+        live["permissions"] = {"defaultMode": "bypassPermissions", "allow": ["private-tool"]}
+        live.update({
+            "model": "updated",
+            "skipDangerousModePermissionPrompt": True,
+            "apiKeyHelper": "private-helper",
+            "extraKnownMarketplaces": {"private-market": {"source": {"path": "private-directory"}}},
+            "accessToken": "private-placeholder",
+            "env": {"SERVICE_ENDPOINT": "private-service", "AWS_CREDENTIALS": "private-setting"},
+        })
+        self.write_live(live)
+        state_path = self.config / ".kesi-sync.json"
+        state = json.loads(state_path.read_text())
+        state["agreed"].append([["settings", "apiKeyHelper"], "private-obsolete-helper"])
+        state_path.write_text(json.dumps(state))
+        self.run_sync("publish")
+        self.assertEqual(self.kesi(), {**safe, "model": "updated"})
+        self.run_sync("install")
+        self.assertEqual(self.live(), live)
+        self.assertNotIn("private-", (self.config / ".kesi-sync.json").read_text())
+
+    def test_external_instruction_link_is_private_on_install_and_publish(self):
+        private = self.config.parent / "private-note.md"
+        private.write_text("personal fixture")
+        instructions = self.config / "CLAUDE.md"
+        instructions.unlink()
+        instructions.symlink_to(private)
+        public = self.repo / "instructions" / "CLAUDE.md"
+        self.run_sync("publish")
+        self.assertEqual(public.read_text(), "rules\n")
+        public.write_text("updated rules\n")
+        self.run_sync("install")
+        self.assertTrue(instructions.is_symlink())
+        self.assertEqual(private.read_text(), "personal fixture")
+
+    def test_linked_command_directory_stays_local(self):
+        commands = self.config / "commands"
+        renamed = self.config.parent / "personal-commands"
+        commands.rename(renamed)
+        commands.symlink_to(renamed, target_is_directory=True)
+        (renamed / "go.md").write_text("personal fixture")
+        self.run_sync("publish")
+        public = self.repo / "commands" / "go.md"
+        self.assertEqual(public.read_text(), "see __CONFIG_DIR__/notes\n")
+        public.unlink()
+        self.run_sync("install")
+        self.assertEqual((commands / "go.md").read_text(), "personal fixture")
+
+    def test_link_to_another_managed_command_can_publish(self):
+        commands = self.config / "commands"
+        (commands / "alias.md").symlink_to("go.md")
+        self.run_sync("publish", Answers("p"))
+        self.assertEqual((self.repo / "commands/alias.md").read_text(), "see __CONFIG_DIR__/notes\n")
+
+    def test_previously_shared_alias_skips_a_keep_local_target_in_both_directions(self):
+        commands = self.config / "commands"
+        private = commands / "personal.md"
+        private.write_text("private fixture")
+        self.run_sync("publish", Answers("l"))
+        alias = commands / "go.md"
+        alias.unlink()
+        alias.symlink_to(private.name)
+        public = self.repo / "commands" / alias.name
+        self.run_sync("publish")
+        self.assertEqual(public.read_text(), "see __CONFIG_DIR__/notes\n")
+        public.write_text("new public command")
+        self.run_sync("install")
+        self.assertEqual(private.read_text(), "private fixture")
+        self.assertTrue(alias.is_symlink())
+
+    def test_instruction_link_to_a_new_command_waits_for_its_own_agreement(self):
+        private = self.config / "commands" / "new.md"
+        private.write_text("draft fixture")
+        live = self.config / "CLAUDE.md"
+        live.unlink()
+        live.symlink_to(private)
+        public = self.repo / "instructions" / live.name
+        answers = Answers("s")
+        self.run_sync("publish", answers)
+        self.assertEqual(len(answers.asked), 1)
+        self.assertFalse((self.repo / "commands" / private.name).exists())
+        self.assertEqual(public.read_text(), "rules\n")
+        public.write_text("updated public instructions")
+        self.run_sync("install")
+        self.assertEqual(private.read_text(), "draft fixture")
+        self.assertTrue(live.is_symlink())
+
+    def test_external_settings_link_stays_local_without_blocking_instruction_sync(self):
+        target = self.config.parent / "personal-settings.json"
+        settings = self.config / "settings.json"
+        settings.rename(target)
+        settings.symlink_to(target)
+        self.write_live({"model": "private-alias"})
+        (self.config / "CLAUDE.md").write_text("updated rules")
+        self.run_sync("publish")
+        self.assertEqual(self.kesi()["model"], "x")
+        self.assertEqual((self.repo / "instructions/CLAUDE.md").read_text(), "updated rules")
+        self.run_sync("install")
+        self.assertEqual(self.live(), {"model": "private-alias"})
+
+    def test_linked_state_file_stops_sync_before_writes(self):
+        state = self.config / ".kesi-sync.json"
+        target = self.config.parent / "personal-state"
+        target.write_text("private fixture")
+        state.unlink()
+        state.symlink_to(target)
+        self.assertNotEqual(self.run_sync("publish"), 0)
+        self.assertEqual(target.read_text(), "private fixture")
+
     def test_install_adds_the_marketplace_only_when_missing(self):
         self.write_kesi({"model": "x", "env": {"A": "1"},
                          "extraKnownMarketplaces": {"kesi": {"source": {"source": "github"}}}})

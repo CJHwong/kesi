@@ -1,8 +1,7 @@
 # claude-ollama
 
 A small, shareable Claude Code profile for local Ollama models. It installs
-into `~/.claude-ollama`, separate from your default `~/.claude`, so your work
-plugins and personal instructions do not follow it.
+into `~/.claude-ollama`, separate from your default `~/.claude`, with its own startup instructions and plugin settings.
 
 ## What is included
 
@@ -67,7 +66,9 @@ work too.
 
 ## Customize
 
-- `CLAUDE.md`: fork it or edit the linked copy.
+- `instructions/CLAUDE.md` holds the public rules. Install copies them to the profile's `CLAUDE.md`. Publish syncs its complete text, so keep it shareable.
+- For private preferences, place the relevant Markdown files under `~/.agents/me/`. The profile reads matching files on demand. Installation also works with that folder absent.
+- Keep personal writing samples, team and project information, machine-specific workflows, and real correction examples in those private files. A file opened for a task becomes part of that model session. Keep credentials in a credential store.
 - `plugins/plugins.txt`: add plugins from any marketplace the profile knows.
 - `plugins/marketplaces.txt`: add another marketplace.
 
@@ -83,10 +84,7 @@ agreed on, kept in `~/.claude-ollama/.kesi-sync.json`:
   keep, or to keep yours local-only, or to skip.
 
 `publish.sh` asks before it shares a new live item, and remembers a
-"keep local" answer. It never shares `hooks`, `statusLine`, `claudeMdExcludes`,
-the kesi marketplace entry, or secret-like env names. For `statusLine`,
-install adds the snapshot's only when the profile has none. Without a terminal, a
-run that needs an answer lists the questions and changes nothing.
+"keep local" answer. Machine-specific permissions, approval preferences, hooks, status line settings, credential helpers, marketplace overrides, and private connection settings stay local. Install can seed a missing setting from the public defaults. Sync skips links to private files in both directions. Without a terminal, a run that needs an answer lists the questions and changes nothing.
 
 ```sh
 git pull && ./install.sh   # take snapshot changes
@@ -94,6 +92,10 @@ git pull && ./install.sh   # take snapshot changes
 ```
 
 `claude plugin update kit@kesi` updates an installed plugin.
+
+The synthetic [judgment evals](evals/evals.json) cover agreement, disagreement, incomplete evidence, and design review. Each case specifies the input and the observable pass criteria.
+
+Review the repository diff before committing, including changes to commands and scripts. The privacy checker in the parent repository flags known patterns and locally configured private words. Review prose for context that a pattern cannot identify.
 
 ## License
 

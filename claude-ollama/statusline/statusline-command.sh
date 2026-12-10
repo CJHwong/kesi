@@ -109,16 +109,9 @@ fi
 # ---------------------------------------------------------------------------
 # Third-party model pricing, from OpenRouter's public model registry.
 #
-# Claude Code computes total_cost_usd from Anthropic's price table even when
-# Anthropic is not serving the model. Measured on a real ollama session
-# (deepseek-v4-flash:cloud, 90 API calls, 6.67M input tokens): the CLI reported
-# $37.90 against an actual $0.96, a 39.5x overstatement. So for a third-party
-# model the figure is replaced with tokens x that model's published rates.
-#
-# Tokens come from the transcript, NOT the payload. `context_window` describes
-# the *current* context, not the session: on the session that wrote this, it read
-# 82,931 input tokens against a true cumulative 1,178,264, and it drops back down
-# after every /compact. The transcript is the only cumulative record.
+# Claude Code estimates costs from Anthropic rates. For a third-party model,
+# use its published rates and sum token usage from its transcript.
+# The context window can shrink after compaction.
 # ---------------------------------------------------------------------------
 PRICING_URL="https://openrouter.ai/api/v1/models"
 pricing_dir="$cache_dir/pricing"

@@ -7,3 +7,4 @@ sessions/
 history.jsonl
 plans/
 cache/
+.kesi-sync.json

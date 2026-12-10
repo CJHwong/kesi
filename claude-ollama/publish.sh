@@ -3,8 +3,7 @@
 #
 # It shares your local changes, leaves snapshot changes for install.sh, and
 # asks when both sides changed the same item. It asks before it shares a new
-# item, and never shares hooks, statusLine, claudeMdExcludes, the kesi
-# marketplace entry or secret-like env names. See lib/profile_sync.py.
+# item. See lib/profile_sync.py for the settings and linked files kept local.
 set -euo pipefail
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

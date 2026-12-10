@@ -10,7 +10,7 @@ agreed on, so a difference shows which side changed:
   both changed, differently      a conflict: you pick the one to keep
 
 Some settings never leave the machine: hooks, statusLine, claudeMdExcludes,
-the kesi marketplace entry, and secret-like env names. Publish asks before it
+permissions, credential helpers, marketplace entries, and private env names. Publish asks before it
 shares a new live item, and remembers a "keep local" answer. Install never
 touches a local-only item that already exists.
 
@@ -26,8 +26,19 @@ from pathlib import Path
 
 STATE_FILE = ".kesi-sync.json"
 PLACEHOLDER = "__CONFIG_DIR__"
-LOCAL_SETTINGS = ("hooks", "statusLine", "claudeMdExcludes")
-SECRET_ENV = re.compile(r"HEADER|TOKEN|SECRET|PASSWORD|KEY|AUTH", re.I)
+LOCAL_SETTINGS = {
+    "hooks", "statusLine", "claudeMdExcludes", "permissions", "extraKnownMarketplaces",
+    "skipDangerousModePermissionPrompt", "skipAutoPermissionPrompt",
+    "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper",
+    "forceLoginOrgUUID", "mcpServers", "pluginConfigs",
+}
+PRIVATE_ENV = re.compile(
+    r"HEADER|TOKEN|SECRET|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|COOKIE|BEARER|CERT|"
+    r"ENDPOINT|HOST|URL|PROXY|DSN|^OTEL_|^AWS_PROFILE$", re.I,
+)
+CREDENTIAL_SETTING = re.compile(
+    r"API[_-]?KEY|AUTHORIZATION|(?:ACCESS|AUTH|REFRESH)[_-]?TOKEN|CREDENTIAL|SECRET|PASSWORD", re.I,
+)
 NEEDS_ANSWER = 3
 
 
@@ -46,9 +57,9 @@ def always_local(path):
         return False
     if path[1] in LOCAL_SETTINGS:
         return True
-    if path[1:] == ("extraKnownMarketplaces", "kesi"):
+    if any(CREDENTIAL_SETTING.search(name) for name in path[1:]):
         return True
-    return path[1] == "env" and len(path) > 2 and bool(SECRET_ENV.search(path[2]))
+    return path[1] == "env" and len(path) > 2 and bool(PRIVATE_ENV.search(path[2]))
 
 
 def decide(agreed, live, kesi):
@@ -117,7 +128,9 @@ class Side:
         self.commands_dir = commands_dir
         # The live side writes its real path; the snapshot keeps a placeholder.
         self.config_dir = config_dir
-        self.settings = read_json(settings_file)
+        self.linked_settings = settings_file.resolve() != settings_file
+        self.linked_commands_dir = commands_dir.resolve() != commands_dir
+        self.settings = {} if self.linked_settings else read_json(settings_file)
         self.changed_settings = False
 
     def file_path(self, path):
@@ -131,13 +144,41 @@ class Side:
     def from_shared(self, text):
         return text.replace(PLACEHOLDER, str(self.config_dir)) if self.config_dir else text
 
-    def items(self):
+    def agreed_targets(self, agreed, local):
+        targets = {}
+        for path in agreed.keys() - local:
+            if path[0] == "file":
+                contents = agreed[path]
+                targets[self.file_path(path)] = self.from_shared(contents) if path[1] == "commands" else contents
+        return targets
+
+    def private_path(self, path, targets):
+        if path[0] == "settings":
+            return self.linked_settings
+        file = self.file_path(path)
+        if self.linked_commands_dir and file.parent == self.commands_dir:
+            return True
+        target = file.resolve()
+        if target == file:
+            return False
+        # An alias may expose only the version approved for the target itself.
+        return target not in targets or not target.is_file() or target.read_text() != targets[target]
+
+    def items(self, targets=None, local=()):
+        targets = targets or {}
         items = settings_items(self.settings)
-        for name, file in self.files.items():
-            if file.exists():
-                items[("file", name)] = file.read_text()
-        for command in sorted(self.commands_dir.glob("*.md")):
-            items[("file", "commands", command.name)] = self.to_shared(command.read_text())
+        files = {("file", name): file for name, file in self.files.items()}
+        if not self.linked_commands_dir:
+            files.update({("file", "commands", file.name): file for file in sorted(self.commands_dir.glob("*.md"))})
+        for path, file in files.items():
+            if self.private_path(path, targets) or not file.is_file():
+                continue
+            if self.config_dir and path in local:
+                # Presence protects the live override on install. Its contents stay private.
+                items[path] = None
+                continue
+            contents = file.read_text()
+            items[path] = self.to_shared(contents) if path[1] == "commands" else contents
         return items
 
     def put(self, path, value):
@@ -161,11 +202,13 @@ class Side:
 
 
 def live_side(config_dir):
-    files = {name: config_dir / name for name in ("CLAUDE.md", "statusline-command.sh")}
-    return Side(config_dir / "settings.json", files, config_dir / "commands", config_dir=config_dir)
+    root = config_dir.resolve()
+    files = {name: root / name for name in ("CLAUDE.md", "statusline-command.sh")}
+    return Side(root / "settings.json", files, root / "commands", config_dir=config_dir)
 
 
 def kesi_side(repo_dir):
+    repo_dir = repo_dir.resolve()
     files = {"CLAUDE.md": repo_dir / "instructions" / "CLAUDE.md",
              "statusline-command.sh": repo_dir / "statusline" / "statusline-command.sh"}
     return Side(repo_dir / "settings" / "settings.json", files, repo_dir / "commands")
@@ -303,12 +346,25 @@ def report(path, step, answer):
 
 
 def sync(mode, config_dir, repo_dir, ask=ask_terminal, interactive=True, kesi_path=None):
+    state_file = config_dir / STATE_FILE
+    if state_file.is_symlink():
+        print(f"{mode}: the sync state must be a regular file", file=sys.stderr)
+        return 1
     live, kesi = live_side(config_dir), kesi_side(repo_dir)
     agreed, local = load_state(config_dir)
-    live_items, kesi_items = live.items(), kesi.items()
+    live_targets, kesi_targets = live.agreed_targets(agreed, local), kesi.agreed_targets(agreed, local)
+    live_items, kesi_items = live.items(live_targets, local), kesi.items(kesi_targets)
     if kesi_path:
         kesi_items[("settings", "extraKnownMarketplaces", "kesi")] = {
             "source": {"source": "directory", "path": str(kesi_path)}}
+    # Omit both sides of private links; a missing item alone would mean deletion.
+    for path in live_items.keys() | kesi_items.keys() | agreed.keys():
+        if live.private_path(path, live_targets) or kesi.private_path(path, kesi_targets):
+            live_items.pop(path, None)
+            kesi_items.pop(path, None)
+            agreed.pop(path, None)
+        elif always_local(path):
+            agreed.pop(path, None)
     steps = plan(mode, live_items, kesi_items, agreed, local)
     questions = [path for path, step in steps if step in ("conflict", "ask_new")]
     if questions and not interactive:

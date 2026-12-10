@@ -1,0 +1,7 @@
+Import job profile
+Rows per import: 200
+Schema version: fixed for the duration of an import
+GET /schemas/v3: 200 sequential calls at 45 ms each
+All 200 responses: identical bytes
+Row validation: 200 calls at 2 ms each
+Worker wait: 0 ms

@@ -102,6 +102,19 @@ removes the links.
 Each config loads an optional local file, which is not in this repo:
 `~/.zshrc.local`, `~/.tmux.local.conf`, `~/.gitconfig.local`.
 
+### Copy from remote tmux over Mosh
+
+Install the [tmux config](tmux/.tmux.conf) on the remote host. In Codex,
+drag to copy text or double-click a word. For a full response, run `/copy`,
+select the response and press Enter. Paste on the machine running your terminal.
+
+If Codex reports a copy but the local clipboard stays unchanged, check that
+the remote `~/.tmux.conf` points to this checkout. For a session that was
+already open when you updated the config, run `tmux source-file ~/.tmux.conf`
+on the remote host. Press `Ctrl+b` then `d` to detach and run
+`tmux attach -t <session>` to rejoin. The new client reads the clipboard
+setting when it attaches. Running jobs continue.
+
 ## Plugins
 
 `plugins/` holds the skills, one plugin per type of task. `kit`, `agent-homes`

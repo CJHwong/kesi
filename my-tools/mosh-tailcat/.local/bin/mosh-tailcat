@@ -13,6 +13,8 @@ Usage:
   mosh-tailcat <ssh-alias>   start mosh-server over ssh, relay through tailcat
   mosh-tailcat <ssh-alias> -- <command...>
                         the same, running the command instead of a shell
+  mosh-tailcat --ssh <alias> [tmux ...]
+                        use SSH with the same optional Ctrl+V handling
   mosh-tailcat proxy <alias> ssh ProxyCommand to the host's sshd through tailcat
   mosh-tailcat server        relay one connection; run by "tailcat serve exec"
   mosh-tailcat doctor        check the tools, the config, each forwarder and
@@ -1204,9 +1206,32 @@ def proxy(host):
     os.execvp("nc", ["nc", "127.0.0.1", str(ssh_port)])
 
 
+def attach_if_available(host, command, via):
+    """Let Remote Come Troll own the terminal for interactive shell and tmux logins."""
+    # The native relay calls us back with "sh -c ...". Pass that transport
+    # and all other commands through unchanged so only one relay owns Ctrl+V.
+    if command and command[0] != "tmux":
+        return
+    if not (os.isatty(0) and os.isatty(1) and ALIAS.fullmatch(host)):
+        return
+    runtime = os.path.expanduser("~/.local/state/rc-troll/bin/rc-troll")
+    if not os.access(runtime, os.X_OK):
+        return
+    try:
+        # Older releases can only attach to an existing tmux session.
+        help_text = subprocess.check_output([runtime, "attach", "--help"], timeout=3,
+                                            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if b"--shell" in help_text and b"--tmux" in help_text:
+            mode = ["--tmux", *command[1:]] if command else ["--shell"]
+            os.execv(runtime, [runtime, "attach", host, "--via", via, *mode])
+    except (OSError, subprocess.SubprocessError):
+        pass  # An optional integration must never prevent the login.
+
+
 def connect(host, command):
     """Start a mosh session. Exit EX_UNAVAILABLE if it cannot be set up, so a
     caller can tell "no session" from "the session ended"."""
+    attach_if_available(host, command, "mosh-tailcat")
     # Ask before anything else reads the terminal, ssh included.
     colours = ask_terminal_colours()
     is_tmux = bool(command) and os.path.basename(command[0]) == "tmux"
@@ -1385,7 +1410,12 @@ def main():
         sys.exit(doctor())
     prepare_cache()
     log_path = CLIENT_LOG
-    if len(arguments) > 2 and arguments[:2] == ["colours", "--"]:
+    if len(arguments) >= 2 and arguments[0] == "--ssh":
+        host, command = arguments[1], arguments[2:]
+        check_alias(host)
+        attach_if_available(host, command, "ssh")
+        os.execvp("ssh", ["ssh", "-t", host, *command])
+    elif len(arguments) > 2 and arguments[:2] == ["colours", "--"]:
         run_with_passed_colours(arguments[2:])
     elif len(arguments) == 2 and arguments[0] == "proxy":
         proxy(arguments[1])

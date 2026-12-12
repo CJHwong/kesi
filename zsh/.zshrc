@@ -117,13 +117,14 @@ fi
 
 # ------------------------------------------------------------- mosh-tailcat ---
 # A bare interactive "ssh <host>" or "mosh <host>" to a host listed in
-# ~/.config/mosh-tailcat/hosts opens mosh over tailcat. Anything else (arguments,
-# no terminal, scripts, agents, git) runs the real command, whose transport
-# ~/.ssh/config already routes through tailcat. mosh-tailcat exits 69 when it
+# ~/.config/mosh-tailcat/hosts opens mosh over tailcat. SSH sessions with a
+# forced TTY or a tmux command use the SSH wrapper below. Scripts and git
+# keep the normal SSH command. mosh-tailcat exits 69 when it
 # cannot set up a session; only then do these fall back to the real command.
 # No leading underscore in these names: Claude Code's shell snapshot drops such
 # functions, which left agent shells with an ssh that called a missing helper.
 mosh_tailcat_host() {
+  (( $+commands[mosh-tailcat] )) || return 1
   [[ $# -eq 1 && -t 0 && -t 1 && -r ~/.config/mosh-tailcat/hosts ]] || return 1
   awk -v host="$1" '$1 == host { found = 1 } END { exit !found }' ~/.config/mosh-tailcat/hosts
 }
@@ -134,10 +135,24 @@ mosh_tailcat_or() {
     local code=$?
     (( code != 69 )) && return $code
     print -u2 "mosh-tailcat: no session to $1, falling back to $fallback"
+    if [[ $fallback == ssh ]]; then
+      mosh-tailcat --ssh "$1"
+      return $?
+    fi
   fi
   command $fallback "$@"
 }
-ssh() { mosh_tailcat_or ssh "$@" }
+# A forced TTY explicitly selects SSH for a configured alias. Keep the
+# image shortcut on shell and tmux logins. Leave other SSH commands alone.
+ssh() {
+  if [[ $# -ge 2 && ($1 == -t || $1 == -tt) && ($# == 2 || $3 == tmux) ]] && mosh_tailcat_host "$2"; then
+    mosh-tailcat --ssh "${@:2}"
+  elif [[ $# -ge 2 && $2 == tmux ]] && mosh_tailcat_host "$1"; then
+    mosh-tailcat --ssh "$@"
+  else
+    mosh_tailcat_or ssh "$@"
+  fi
+}
 mosh() { mosh_tailcat_or mosh "$@" }
 
 # mosh drops the colour queries that tmux sends, so tmux in a mosh session

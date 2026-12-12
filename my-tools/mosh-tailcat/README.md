@@ -58,6 +58,24 @@ Host:
 3. `listener/install.sh --allow <key>` for each client. On the client, `tailcat printpub` prints the key.
 4. The address is in `~/.config/mosh-tailcat/address`. Copy it to the client's hosts file.
 
+### Paste a local image into remote tmux
+
+Install the [Remote Come Troll runtime](https://github.com/CJHwong/remote-come-troll/blob/main/docs/guides.md#paste-images)
+on both machines. On the client, open a fresh shell and connect with
+`mosh-tailcat <alias>` or `mosh-tailcat --ssh <alias>`. With the
+[zsh functions](../../zsh/.zshrc), `ssh <alias>` and `mosh <alias>` use
+Mosh for configured hosts. Use `ssh -t <alias>` for SSH.
+
+Attach to tmux on the default socket. Copy a screenshot locally, focus a
+Claude Code or Codex prompt and press **Ctrl+V**. Review the draft before
+pressing Enter. Remote Come Troll shrinks the image locally and sends it
+over a separate SSH connection after verifying the focused pane. Keep
+using the terminal’s usual shortcut for text.
+
+Reconnect existing clients to enable the shortcut. Running tmux sessions
+can stay open. If the local runtime is missing or too old, logins still
+work without the shortcut.
+
 ### The listener
 
 - **macOS**: a LaunchAgent in `~/Library/LaunchAgents`. It runs while you are logged in, and starts again at login after a reboot. Its logs are in `~/Library/Logs/mosh-tailcat*.log`.

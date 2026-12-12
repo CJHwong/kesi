@@ -25,7 +25,7 @@ flowchart LR
     zed("Zed")
   end
   subgraph mine["my tools"]
-    panel("agent-stat<br>menu bar")
+    panel("Remote Come Troll<br>menu bar")
     pipedesk("PipeDesk")
     mt("mosh-tailcat<br><i>runs mosh-client</i>")
     subgraph ssh["ssh"]
@@ -43,7 +43,7 @@ flowchart LR
     sshd("sshd")
     subgraph tmux["tmux"]
       agents("Claude Code, Codex<br><i>kesi plugins</i>")
-      sidebar("agent-stat sidebar")
+      sidebar("Remote Come Troll sidebar")
     end
   end
 

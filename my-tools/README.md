@@ -63,13 +63,13 @@ An ssh ProxyCommand that tries the LAN, then tailcat, jump and relay routes.
 - `~/.ssh/config`, see `ssh-route/examples/ssh_config`
 - How routes race: `ssh-route/README.md`
 
-## agent-stat
+## Remote Come Troll
 
-[CJHwong/agent-stat](https://github.com/CJHwong/agent-stat): a menu bar panel
-and tmux sidebar for agent sessions.
+[Remote Come Troll](https://github.com/CJHwong/remote-come-troll) shows
+agent sessions in the macOS menu bar, web console and tmux sidebar.
 
-- `python3 install.py --apply`, then the sidebar installer
-- `~/.config/agent-stat/routes.json`
+- Open Settings → Integrations for each machine or run `rc-troll setup`.
+- Edit machines in Settings or `~/.config/remote-come-troll/config.toml`.
 
 ## PipeDesk
 

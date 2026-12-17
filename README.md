@@ -7,6 +7,7 @@ Machine and work settings live elsewhere.
 | Folder | Holds |
 |---|---|
 | `zsh/`, `tmux/`, `git/`, `vim/`, `helix/`, `zed/`, `ghostty/`, `lazygit/` | configs, linked into `~` |
+| `ssh/` | agent rules for `~/.ssh`, linked into `~`. Keys and `config` stay out of this repo. |
 | `snippets/` | optional zsh setup, one tool per folder |
 | `my-tools/` | tools I wrote, and the setup my other tools need |
 | `plugins/` | Claude Code and Codex skills |
@@ -87,7 +88,7 @@ flowchart LR
 
 ```sh
 cd kesi                     # .stowrc: target ~, no folding
-stow zsh tmux git vim helix zed ghostty lazygit
+stow zsh tmux git vim helix zed ghostty lazygit ssh
 stow -d snippets mise rust pnpm      # the optional tools this machine uses
 stow -d my-tools mosh-tailcat ssh-route
 claude plugin marketplace add CJHwong/kesi

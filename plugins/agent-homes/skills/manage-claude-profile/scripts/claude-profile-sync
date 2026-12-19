@@ -927,6 +927,19 @@ run_config_mode() {
   fi
 }
 
+# Print the launch function that goes into the shell file. Arguments: function
+# name, quoted check command, quoted profile path. `--yes` skips the prompt and
+# keeps the expired-credential stop, because `--gate` lets an expiring one pass.
+# The tests call this function.
+build_launch_function() {
+  local function_name="$1"
+  local check_path="$2"
+  local target_path="$3"
+
+  printf '%s() {\n  # --yes: no prompt, but an expired credential still stops the launch.\n  local check=--ask\n  [[ $1 == --yes ]] && { check=--gate; shift; }\n  %s --quiet "$check" %s || return 1\n  CLAUDE_CONFIG_DIR=%s claude "$@"\n}' \
+    "$function_name" "$check_path" "$target_path" "$target_path"
+}
+
 # Sourcing the file loads the functions and runs nothing. The tests rely on this.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
@@ -976,8 +989,7 @@ if [[ "$alias_name" =~ ^claude-[[:alnum:]][[:alnum:]_.-]*$ ]]; then
   if ask_yes_no "Emit a launch function that checks expiry first, instead of an alias?" n; then
     check_path="$(printf '%q' "$script_dir/claude-profile-check")"
     target_path="$(printf '%q' "$target_dir")"
-    snippet_body="$(printf '%s() {\n  %s --gate %s >/dev/null || return 1\n  CLAUDE_CONFIG_DIR=%s claude "$@"\n}' \
-      "$alias_name" "$check_path" "$target_path" "$target_path")"
+    snippet_body="$(build_launch_function "$alias_name" "$check_path" "$target_path")"
     printf 'Optional shell function (checks expiry, then launches):\n%s\n' "$snippet_body"
   else
     snippet_body="alias $alias_name='CLAUDE_CONFIG_DIR=$target_dir claude'"

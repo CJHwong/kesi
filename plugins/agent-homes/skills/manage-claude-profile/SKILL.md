@@ -383,13 +383,27 @@ offers a launch function instead of an alias:
 
 ```sh
 claude-work() {
-  <this-skill-directory>/scripts/claude-profile-check --gate ~/profiles/work >/dev/null || return 1
+  # --yes: no prompt, but an expired credential still stops the launch.
+  local check=--ask
+  [[ $1 == --yes ]] && { check=--gate; shift; }
+  <this-skill-directory>/scripts/claude-profile-check --quiet "$check" ~/profiles/work || return 1
   CLAUDE_CONFIG_DIR=~/profiles/work claude "$@"
 }
 ```
 
-Expiring credentials pass the gate. A Keychain credential renews on use. A
-carried `token.json` or env token does not, so it will stop at its expiry.
+By default the function runs `claude-profile-check --ask`. It asks before every
+launch that has a usable credential.
+
+`claude-work --yes` skips the prompt. The function then runs the check with
+`--gate`. An expiring credential passes the gate. An expired or missing
+credential still stops the launch. The function removes `--yes` from the
+arguments, so `claude` never sees it. Only a first argument of `--yes` counts.
+Any other argument goes to `claude` unchanged.
+
+With `--yes`, an expiring credential still prints its row with the expiry time.
+No deadline line and no prompt follow. Use it only when you already know the
+session ends before the expiry. A Keychain credential renews on use. A carried
+`token.json` or env token does not, so it will stop at its expiry.
 
 Both modes also offer to add the alias or function to `~/.zshrc.local`, the
 machine-local file that `~/.zshrc` sources. A linked `~/.zshrc` belongs to

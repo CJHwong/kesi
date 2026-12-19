@@ -38,7 +38,7 @@
       "name": "agent-homes",
       "description": "Claude Code and Codex homes: isolated profiles, session sync, and project cleanup.",
       "source": "./plugins/agent-homes",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "category": "development",
       "tags": [
         "profile",

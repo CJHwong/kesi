@@ -160,10 +160,21 @@ launch function instead of an alias:
 
 ```
 codex-work() {
-  ~/.local/bin/codex-profile-check --quiet --ask "$HOME/.codex-work" || return 1
+  # --yes: no prompt, but an expired credential still stops the launch.
+  local check=--ask
+  [[ $1 == --yes ]] && { check=--gate; shift; }
+  ~/.local/bin/codex-profile-check --quiet "$check" "$HOME/.codex-work" || return 1
   CODEX_HOME="$HOME/.codex-work" codex "$@"
 }
 ```
+
+By default the function runs `codex-profile-check --ask`.
+
+`codex-work --yes` skips the prompt. The function then runs the check with
+`--gate`. An expiring credential passes the gate. An expired or missing
+credential still stops the launch. The function removes `--yes` from the
+arguments, so `codex` never sees it. Only a first argument of `--yes` counts.
+Any other argument goes to `codex` unchanged.
 
 The function calls a copy of the check at `${XDG_BIN_HOME:-~/.local/bin}`, which
 the script writes when it emits the function. An installed skill sits in a

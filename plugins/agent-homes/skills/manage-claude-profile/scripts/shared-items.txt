@@ -7,6 +7,11 @@
 # To use your own list without editing this file, put a copy at
 #   $XDG_CONFIG_HOME/claude-profile/shared-items.txt   (default ~/.config/...)
 # or point CLAUDE_PROFILE_SHARED_ITEMS at any file.
+#
+# The skills item is special. The script never shares skills/synced/. Claude Code
+# writes an account bucket there. In a shared folder, other agents see each account
+# skill twice. Each profile gets a real skills folder with its own empty synced
+# folder. All other entries of the source skills folder come in by link or copy.
 
 CLAUDE.md
 AGENTS.md

@@ -175,7 +175,7 @@ Config mode asks what the profile inherits before it asks how to carry it.
 
 | Scenario | Carries | Session history |
 |---|---|---|
-| `1` config only | `CLAUDE.md`, `settings.json`, `agents`, `skills`, and the rest of the config list | The profile keeps its own |
+| `1` config only | `CLAUDE.md`, `settings.json`, `agents`, `skills` (all but `skills/synced`), and the rest of the config list | The profile keeps its own |
 | `2` everything | the same config, plus the session-state items | Shared with the source |
 
 Scenario 2 adds `projects`, `history.jsonl`, `sessions`, `session-env`, `tasks`,
@@ -253,6 +253,18 @@ Two smaller behaviours worth knowing:
   rather than replaced, and reported as `kept: <name> (delete the directory to
   refresh it)`. Replacing it silently could destroy work that is not in the
   source.
+- The `skills` item is never linked as one folder. Claude Code writes an account
+  bucket into `skills/synced/`. A shared folder would put that bucket in the
+  source and in every profile. An agent that scans the folder recursively then
+  sees each account skill twice and reports name collisions. So mode 2 gives
+  the profile a real `skills/` folder with its own empty `synced/`. It carries
+  every other top-level entry of the source `skills/` by symlink or copy, and
+  never carries `synced`.
+  - If the profile has `skills` as a symlink, mode 2 replaces the symlink with
+    the real folder and reports `replaced: skills`. No data lives behind that
+    symlink in the profile.
+  - If the profile has a real `skills/` folder, mode 2 keeps each existing entry
+    (`kept: skills/<name>`) and adds only the missing ones.
 
 Config items come from a list, not from the script. Resolution order:
 

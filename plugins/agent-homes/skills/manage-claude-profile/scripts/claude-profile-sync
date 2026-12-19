@@ -320,6 +320,73 @@ better_credential() {
   return 1
 }
 
+# Carry one top-level entry of the source skills folder into the profile.
+install_skills_entry() {
+  local sync_mode="$1"
+  local source_entry="$2"
+  local target_skills="$3"
+  local entry_name="${source_entry##*/}"
+  local target_entry="$target_skills/$entry_name"
+
+  if [ -e "$target_entry" ] || [ -L "$target_entry" ]; then
+    printf 'kept: skills/%s\n' "$entry_name"
+    return 0
+  fi
+
+  case "$sync_mode" in
+    symlink)
+      command ln -s "$source_entry" "$target_entry"
+      printf 'linked: skills/%s\n' "$entry_name"
+      ;;
+    copy)
+      if [ -f "$source_entry" ]; then
+        command cp -aL "$source_entry" "$target_skills/"
+      else
+        command cp -a "$source_entry" "$target_skills/"
+      fi
+      printf 'copied: skills/%s\n' "$entry_name"
+      ;;
+    *)
+      fail "unknown synchronization mode: $sync_mode"
+      ;;
+  esac
+}
+
+# Claude Code writes an account bucket into skills/synced/. A shared skills
+# folder would put that bucket in every profile, and a tool that scans the
+# folder recursively would then see each account skill twice. So each profile
+# gets a real skills folder with its own empty synced/, and every other entry
+# of the source skills folder comes in by the chosen mode.
+install_skills_item() {
+  local sync_mode="$1"
+  local source_item="$2"
+  local target_item="$3"
+  local source_entry
+
+  if [ -L "$target_item" ]; then
+    command rm -f "$target_item"
+    printf 'replaced: skills (a symlink became a real folder with its own synced/)\n'
+  elif [ -e "$target_item" ] && [ ! -d "$target_item" ]; then
+    # A plain file may be the user's own data. Never delete it silently.
+    printf 'kept: skills (a file, not a folder; delete it to refresh)\n'
+    return 0
+  fi
+
+  command mkdir -p "$target_item"
+
+  while IFS= read -r -d '' source_entry; do
+    [ "${source_entry##*/}" != "synced" ] || continue
+    install_skills_entry "$sync_mode" "$source_entry" "$target_item"
+  done < <(command find "$source_item/" -mindepth 1 -maxdepth 1 -print0)
+
+  if [ -d "$target_item/synced" ]; then
+    printf 'kept: skills/synced (this profile keeps its own)\n'
+  else
+    command mkdir "$target_item/synced"
+    printf 'created: skills/synced (empty, this profile keeps its own)\n'
+  fi
+}
+
 install_shared_item() {
   local sync_mode="$1"
   local source_dir="$2"
@@ -330,6 +397,11 @@ install_shared_item() {
   local target_item="$target_dir/$item_name"
 
   if [ ! -e "$source_item" ] && [ ! -L "$source_item" ]; then
+    return 0
+  fi
+
+  if [ "$item_name" = "skills" ] && [ -d "$source_item" ]; then
+    install_skills_item "$sync_mode" "$source_item" "$target_item"
     return 0
   fi
 
@@ -854,6 +926,11 @@ run_config_mode() {
     printf 'Run auth mode to add this machine, or copy in a token.json from another machine.\n'
   fi
 }
+
+# Sourcing the file loads the functions and runs nothing. The tests rely on this.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+  return 0
+fi
 
 [ -t 0 ] || fail "run this script from an interactive terminal"
 

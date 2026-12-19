@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Fetch a profile's credential from the machine that owns it.
+
+Usage:
+  agent-auth-pull <host> [profile]
+
+PROFILE defaults to HOST. The script looks for these profile folders:
+
+  ~/.codex-<profile>    <host>:~/.codex/auth.json            -> auth.json
+  ~/.claude-<profile>   <host>:~/.claude/.credentials.json   -> token.json
+
+It handles every folder that exists. Each fetch is checked before it replaces
+the old file. A failed or invalid fetch keeps the old file. For a Claude
+profile the script then runs `claude-profile-refresh --install-keychain
+--force-install`, so Claude Code reads the new credential.
+
+At the end it prints one table with the state of every updated profile.
+
+Exit codes:
+  0   every fetch worked
+  1   a fetch failed, an install failed, or no profile folder exists
+  2   wrong arguments
+
+Test hooks (environment variables):
+  AGENT_AUTH_PULL_SSH            the ssh command (default: ssh)
+  AGENT_AUTH_PULL_CODEX_CHECK    path of codex-profile-check
+  AGENT_AUTH_PULL_CLAUDE_CHECK   path of claude-profile-check
+  AGENT_AUTH_PULL_CLAUDE_REFRESH path of claude-profile-refresh
+  HOME                           the home folder that holds the profiles
+
+The script never prints a token.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+
+SSH_TIMEOUT_SECONDS = 60
+
+SAFE_HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*")
+SAFE_PROFILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+PROFILE_WIDTH = 20  # same as COLUMN_WIDTHS in the check scripts
+STATUS_WIDTH = 9
+EXPIRES_WIDTH = 12
+LEFT_WIDTH = 8
+
+CODEX = "codex"
+CLAUDE = "claude"
+
+
+@dataclass
+class Kind:
+    """What differs between a Codex profile and a Claude profile."""
+
+    name: str
+    folder_prefix: str
+    remote_path: str
+    target_name: str
+    required_keys: tuple
+    check_script: str
+    check_search: tuple
+    expiry_divisor: int
+
+
+KINDS = [
+    Kind(
+        name=CODEX,
+        folder_prefix=".codex-",
+        remote_path="~/.codex/auth.json",
+        target_name="auth.json",
+        required_keys=("tokens", "refresh_token"),
+        check_script="codex-profile-check",
+        check_search=("../../manage-codex-profile/scripts",),
+        expiry_divisor=1,
+    ),
+    Kind(
+        name=CLAUDE,
+        folder_prefix=".claude-",
+        remote_path="~/.claude/.credentials.json",
+        target_name="token.json",
+        required_keys=("claudeAiOauth", "accessToken"),
+        check_script="claude-profile-check",
+        check_search=(),
+        expiry_divisor=1000,
+    ),
+]
+
+
+@dataclass
+class Settings:
+    home: str
+    ssh_command: list
+    script_dir: str
+    overrides: dict = field(default_factory=dict)
+
+
+def settings_from_environment():
+    return Settings(
+        home=os.path.expanduser("~"),
+        ssh_command=shlex.split(os.environ.get("AGENT_AUTH_PULL_SSH", "ssh")),
+        script_dir=os.path.dirname(os.path.realpath(__file__)),
+        overrides={
+            "codex-profile-check": os.environ.get("AGENT_AUTH_PULL_CODEX_CHECK"),
+            "claude-profile-check": os.environ.get("AGENT_AUTH_PULL_CLAUDE_CHECK"),
+            "claude-profile-refresh": os.environ.get("AGENT_AUTH_PULL_CLAUDE_REFRESH"),
+        },
+    )
+
+
+def find_sibling(settings, name, extra_dirs=()):
+    """Find a helper script: override, next to this script, plugin layout, PATH."""
+    override = settings.overrides.get(name)
+    if override:
+        return override
+    candidates = [settings.script_dir]
+    candidates += [os.path.join(settings.script_dir, rel) for rel in extra_dirs]
+    for folder in candidates:
+        path = os.path.normpath(os.path.join(folder, name))
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return shutil.which(name)
+
+
+def display_path(settings, path):
+    if path == settings.home or path.startswith(settings.home + os.sep):
+        return "~" + path[len(settings.home):]
+    return path
+
+
+def last_line(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def fetch_remote(settings, host, remote_path):
+    """Return (text, error_line). text is None when ssh failed."""
+    command = settings.ssh_command + [
+        "-o", "ConnectTimeout=10",
+        "-o", "RequestTTY=no",
+        host,
+        f"cat {remote_path}",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=SSH_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"ssh timed out after {SSH_TIMEOUT_SECONDS}s"
+    except OSError as error:
+        return None, str(error)
+    if result.returncode != 0:
+        return None, last_line(result.stderr)
+    return result.stdout, last_line(result.stderr)
+
+
+def holds_required_keys(text, required_keys):
+    """True when the text is JSON and the nested key path holds a non-empty string."""
+    try:
+        node = json.loads(text)
+    except ValueError:
+        return False
+    for key in required_keys:
+        if not isinstance(node, dict):
+            return False
+        node = node.get(key)
+    return isinstance(node, str) and bool(node)
+
+
+def write_atomic(target, text):
+    """Write TEXT to the real file behind TARGET with mode 600.
+
+    A symlinked target keeps its link. The temp file lives in the folder of
+    the real file, so the rename stays on one filesystem.
+    """
+    real_target = os.path.realpath(target)
+    folder = os.path.dirname(real_target)
+    handle, temp_path = tempfile.mkstemp(prefix=".agent-auth-pull-", dir=folder)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, real_target)
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+        raise
+
+
+def pull_credential(settings, kind, host, profile_dir):
+    """Fetch, validate, and write one credential. Return True on success."""
+    target = os.path.join(profile_dir, kind.target_name)
+    text, error_line = fetch_remote(settings, host, kind.remote_path)
+    if text is None or not holds_required_keys(text, kind.required_keys):
+        print(
+            f"agent-auth-pull: cannot fetch {kind.remote_path} from {host}. "
+            f"Kept {display_path(settings, target)}.",
+            file=sys.stderr,
+        )
+        if error_line:
+            print(error_line, file=sys.stderr)
+        return False
+    try:
+        write_atomic(target, text)
+    except OSError as error:
+        print(
+            f"agent-auth-pull: cannot write {display_path(settings, target)}: "
+            f"{error.strerror or error}. Kept the old file.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def install_claude_keychain(settings, profile_dir):
+    refresh = find_sibling(settings, "claude-profile-refresh")
+    if not refresh:
+        print(
+            "agent-auth-pull: cannot find claude-profile-refresh. "
+            f"{display_path(settings, profile_dir)} keeps token.json only.",
+            file=sys.stderr,
+        )
+        return False
+    result = subprocess.run(
+        [refresh, profile_dir, "--install-keychain", "--force-install"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        print(
+            f"agent-auth-pull: claude-profile-refresh failed for "
+            f"{display_path(settings, profile_dir)} (exit {result.returncode}). "
+            "token.json is updated. The Keychain entry is not.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def check_profile(settings, kind, profile_dir):
+    """Return a row dict from the check script, or None if it cannot run."""
+    check = find_sibling(settings, kind.check_script, kind.check_search)
+    if not check:
+        print(
+            f"agent-auth-pull: cannot find {kind.check_script}. "
+            f"No table row for {display_path(settings, profile_dir)}.",
+            file=sys.stderr,
+        )
+        return None
+    result = subprocess.run(
+        [check, "--json", profile_dir],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    row = {
+        "profile": os.path.basename(profile_dir),
+        "status": "unknown",
+        "expiry_epoch": None,
+        "credential": "-",
+    }
+    try:
+        reports = json.loads(result.stdout)["profiles"]
+    except (ValueError, KeyError, TypeError):
+        return row
+    if not reports:
+        return row
+    report = reports[0]
+    row["status"] = report.get("status") or "unknown"
+    row["credential"] = report.get("credential") or "-"
+    if report.get("access_exp"):
+        row["expiry_epoch"] = report["access_exp"] / kind.expiry_divisor
+    return row
+
+
+def format_left(seconds_left):
+    if seconds_left <= 0:
+        return "expired"
+    hours, minutes = divmod(int(seconds_left) // 60, 60)
+    return f"{hours}h{minutes:02d}m"
+
+
+def format_row(row, now, widths):
+    if row["expiry_epoch"] is None:
+        expires, left = "unknown", "-"
+    else:
+        local = time.localtime(row["expiry_epoch"])
+        expires = time.strftime("%m-%d %H:%M", local)
+        left = format_left(row["expiry_epoch"] - now)
+    return (
+        f"{row['profile']:<{widths[0]}} {row['status']:<{widths[1]}} "
+        f"{expires:<{EXPIRES_WIDTH}} {left:<{LEFT_WIDTH}} {row['credential']}"
+    )
+
+
+def format_table(rows, now):
+    """One aligned table. A longer name or status widens its column."""
+    profile_width = max([PROFILE_WIDTH] + [len(row["profile"]) for row in rows])
+    status_width = max([STATUS_WIDTH] + [len(row["status"]) for row in rows])
+    widths = (profile_width, status_width)
+    lines = [
+        f"{'PROFILE':<{profile_width}} {'STATUS':<{status_width}} "
+        f"{'EXPIRES':<{EXPIRES_WIDTH}} {'LEFT':<{LEFT_WIDTH}} CREDENTIAL"
+    ]
+    lines += [format_row(row, now, widths) for row in rows]
+    return "\n".join(lines)
+
+
+def update_profile(settings, kind, host, profile_dir, rows):
+    """Pull one profile. Return True when everything it needs worked."""
+    if not pull_credential(settings, kind, host, profile_dir):
+        return False
+    installed = True
+    if kind.name == CLAUDE:
+        installed = install_claude_keychain(settings, profile_dir)
+    row = check_profile(settings, kind, profile_dir)
+    if row is None:
+        return False
+    rows.append(row)
+    return installed
+
+
+def find_profile_dirs(settings, profile):
+    found = []
+    for kind in KINDS:
+        path = os.path.join(settings.home, kind.folder_prefix + profile)
+        if os.path.isdir(path):
+            found.append((kind, path))
+    return found
+
+
+def parse_arguments(argv):
+    parser = argparse.ArgumentParser(
+        prog="agent-auth-pull",
+        usage="agent-auth-pull <host> [profile]",
+        description="Fetch a profile's credential from the machine that owns it.",
+    )
+    parser.add_argument("host")
+    parser.add_argument("profile", nargs="?")
+    args = parser.parse_args(argv)
+    # A host that starts with "-" would reach ssh as an option, and a profile
+    # with "/" would point outside the home folder.
+    if not SAFE_HOST.fullmatch(args.host):
+        parser.error(f"invalid host: {args.host!r}")
+    if args.profile is not None and not SAFE_PROFILE.fullmatch(args.profile):
+        parser.error(f"invalid profile: {args.profile!r}")
+    return args
+
+
+def main(argv=None, settings=None, now=None):
+    args = parse_arguments(sys.argv[1:] if argv is None else argv)
+    settings = settings or settings_from_environment()
+    profile = args.profile or args.host
+
+    profile_dirs = find_profile_dirs(settings, profile)
+    if not profile_dirs:
+        print(
+            f"agent-auth-pull: no profile folder ~/.codex-{profile} "
+            f"or ~/.claude-{profile}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    rows = []
+    failed = False
+    for kind, profile_dir in profile_dirs:
+        if not update_profile(settings, kind, args.host, profile_dir, rows):
+            failed = True
+
+    if rows:
+        print(format_table(rows, time.time() if now is None else now))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -123,6 +123,11 @@ CODEX_HOME=~/profiles/work codex login
 
 Config mode never reads or moves `auth.json`.
 
+To fetch a fresh `auth.json` from the machine that owns it, use `agent-auth-pull`
+from the `manage-claude-profile` skill, for example `agent-auth-pull laptop work`.
+It checks the fetch before it replaces the file. See the section on
+`agent-auth-pull` in that skill for the risks and the install steps.
+
 ## Expiry and duplicates
 
 `scripts/codex-profile-check` reports the access-token expiry and duplicate

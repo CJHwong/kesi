@@ -396,6 +396,69 @@ machine-local file that `~/.zshrc` sources. A linked `~/.zshrc` belongs to
 a dotfiles repo, so it stays untouched. The script writes one managed block, backs up the file first, and refuses when the same
 name is defined outside the block.
 
+### scripts/agent-auth-pull
+
+Fetches a profile's credential from the machine that owns it. It covers Codex
+and Claude profiles.
+
+```
+agent-auth-pull <host> [profile]
+```
+
+`profile` defaults to `host`. The script handles each folder that exists:
+
+| Folder | Fetches from the host | Writes |
+|---|---|---|
+| `~/.codex-<profile>` | `~/.codex/auth.json` | `auth.json` |
+| `~/.claude-<profile>` | `~/.claude/.credentials.json` | `token.json` |
+
+Examples:
+
+```
+agent-auth-pull work-mac
+agent-auth-pull laptop work
+```
+
+The first example uses `work-mac` as the host and as the profile name. The second
+fetches from `laptop` into `~/.codex-work` and `~/.claude-work`.
+
+For a Claude profile, the script then runs `claude-profile-refresh <profile-dir>
+--install-keychain --force-install`. Claude Code reads the Keychain entry, not
+`token.json`. It hides the output of that command.
+
+**Why it beats `scp`.** `scp` overwrites the target even when the fetch is
+empty or partial. This script checks the fetch first:
+
+1. The text must be valid JSON.
+2. Codex needs `.tokens.refresh_token`. Claude needs `.claudeAiOauth.accessToken`.
+3. The script writes a temp file in the same folder, sets mode 600, and renames it.
+
+If a check fails, the old file stays. The script prints `agent-auth-pull: cannot
+fetch <remote> from <host>. Kept <target>.`, adds the last line of the ssh
+error if there is one, and exits 1. The other profiles still run. A symlinked
+target keeps its link, and the script writes the real file.
+
+At the end the script prints one table for the updated profiles:
+
+```
+PROFILE         STATUS    EXPIRES      LEFT     CREDENTIAL
+.codex-work     ok        12-23 04:42  85h4m    0123abcd4567
+.claude-work    ok        12-19 19:57  4h19m    89abcdef0123
+```
+
+`EXPIRES` is local time. The script never prints a token.
+
+**Known risk.** A session that runs for the same profile can renew its token
+later. That renewal can overwrite the fresh file, and it rotates the refresh
+token on the owner machine. End the session before you pull. For Claude, end it
+before the access token expires, about 15 minutes ahead.
+
+**Install.** Copy the script to a fixed place, such as `~/.local/bin`. Copy
+`claude-profile-refresh` and `claude-profile-check` there too. If the script
+cannot find `codex-profile-check` next to itself, it searches `PATH`, so copy
+that script as well. Never point a shell function at the plugin cache path.
+That path holds the plugin version and breaks on the next update.
+
 ## Workflows
 
 **A second profile for yourself.** Run the sync script twice against the same

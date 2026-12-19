@@ -8,21 +8,37 @@ Options:
   --margin-hours N   Warn when the access token expires within N hours (default 1).
   --gate             Exit 11 only for an unusable credential. Expiring
                      credentials warn and pass, so a launch function can run.
+  --ask              Before launch, show the expiry and a deadline, then ask
+                     whether to continue (default no). Asks on every launch
+                     with a usable credential, because a Claude access token
+                     never lives longer than about 8 hours. Not usable in a
+                     non-interactive shell.
   --quiet            Print warnings and failures only.
   --json             Print a machine-readable report.
 
 With no PROFILE arguments, ~/.claude and every ~/.claude-* directory are
 checked. A profile with no credential is skipped unless it was named.
 
+Each text row has fixed columns (the same columns as codex-profile-check):
+
+  PROFILE (15)  STATUS (9)  EXPIRES (12, local time)  LEFT (8)  CREDENTIAL  DETAIL
+
 The credential source decides who renews it:
 
   token.json or settings env token   nothing renews it
   Keychain entry                     Claude Code renews it on use
 
+The source shows keychain when this profile's Keychain entry holds the same
+refresh token as token.json. The check only reads the Keychain. It never
+prints a token.
+
 Exit codes:
   0   all usable
   10  at least one credential expires within the margin
   11  at least one credential is expired, missing, or unreadable
+
+With --ask, exit 0 means the answer was yes (or nothing needed a prompt). Exit
+11 means expired, missing, answer no, or no terminal to ask at.
 
 The report never prints a token or an email. A credential is identified by a
 short hash of its refresh token, so two profiles that share one credential show
@@ -55,17 +71,32 @@ def keychain_service(home):
 
 
 def read_keychain(service):
-    result = subprocess.run(
-        ["security", "find-generic-password", "-s", service, "-w"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-w"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        # No `security` tool (not macOS): there is no Keychain to read.
+        return None
     if result.returncode != 0:
         return None
     try:
         return json.loads(result.stdout)
-    except Exception:
+    except ValueError:
         return None
+
+
+def keychain_holds_token(keychain_reader, home, refresh_token):
+    """True when this profile's Keychain entry holds the same refresh token."""
+    if not refresh_token:
+        return False
+    entry = keychain_reader(keychain_service(home))
+    if not entry:
+        return False
+    oauth = entry.get("claudeAiOauth") or entry
+    return oauth.get("refreshToken") == refresh_token
 
 
 def read_settings_token(home):
@@ -78,31 +109,35 @@ def read_settings_token(home):
     return (settings.get("env") or {}).get("ANTHROPIC_AUTH_TOKEN")
 
 
-def utc_time(epoch_ms):
-    if not epoch_ms:
-        return "unknown"
-    return datetime.datetime.fromtimestamp(
-        epoch_ms / 1000, datetime.timezone.utc
-    ).strftime("%Y-%m-%d %H:%MZ")
+# Shared with codex-profile-check. Keep both copies the same.
+COLUMN_WIDTHS = (20, 9, 12, 8, 12)
+RENEWAL_BUFFER_SECONDS = 15 * 60
 
 
-def human_delta(seconds):
-    hours, minutes = divmod(int(seconds) // 60, 60)
-    if hours:
-        return f"{hours}h"
-    return f"{minutes}m"
+def local_time(epoch_seconds, pattern="%m-%d %H:%M"):
+    if not epoch_seconds:
+        return "-"
+    return datetime.datetime.fromtimestamp(epoch_seconds).strftime(pattern)
 
 
-def describe(epoch_ms, now_ms):
-    if not epoch_ms:
-        return "unknown"
-    delta = int((epoch_ms - now_ms) // 1000)
-    if delta < 0:
-        return f"{utc_time(epoch_ms)} (expired {human_delta(-delta)} ago)"
-    return f"{utc_time(epoch_ms)} ({human_delta(delta)} left)"
+def time_left(epoch_seconds, now_seconds):
+    if not epoch_seconds:
+        return "-"
+    remaining = int(epoch_seconds - now_seconds)
+    if remaining < 0:
+        return "expired"
+    hours, minutes = divmod(remaining // 60, 60)
+    return f"{hours}h{minutes:02d}m"
 
 
-def read_profile(home, now_ms):
+def format_row(name, status, expires, left, credential, detail):
+    cells = [name, status, expires, left, credential]
+    padded = [f"{cell:<{width}}" for cell, width in zip(cells, COLUMN_WIDTHS)]
+    return " ".join(padded + [detail]).rstrip()
+
+
+def read_profile(home, now_ms, keychain_reader=None):
+    keychain_reader = keychain_reader or read_keychain
     name = os.path.basename(home)
     report = {
         "name": name,
@@ -127,6 +162,8 @@ def read_profile(home, now_ms):
             return report
         oauth = credential.get("claudeAiOauth") or credential
         report["source"] = "token.json"
+        if keychain_holds_token(keychain_reader, home, oauth.get("refreshToken")):
+            report["source"] = "keychain"
     else:
         settings_token = read_settings_token(home)
         if settings_token:
@@ -137,7 +174,7 @@ def read_profile(home, now_ms):
             return report
 
         service = keychain_service(home)
-        credential = read_keychain(service)
+        credential = keychain_reader(service)
         if credential is None:
             report["detail"] = f"no token.json and no Keychain entry ({service})"
             return report
@@ -197,6 +234,72 @@ def gate_exit(reports):
     return worst
 
 
+ASKABLE_STATUSES = ("ok", "expiring")
+STATUS_LABELS = {"hard-expired": "hard-exp"}
+
+
+def report_row(report, now_seconds):
+    access_exp = (report["access_exp"] or 0) / 1000
+    refresh_exp = (report["refresh_exp"] or 0) / 1000
+    detail = [f"source {report['source'] or 'none'}"]
+    if refresh_exp:
+        detail.append(f"refresh-exp {local_time(refresh_exp, '%m-%d')}")
+    if report["detail"]:
+        detail.append(report["detail"])
+    return format_row(
+        report["name"],
+        STATUS_LABELS.get(report["status"], report["status"]),
+        local_time(access_exp),
+        time_left(access_exp, now_seconds),
+        report["credential"] or "none",
+        ", ".join(detail),
+    )
+
+
+def row_is_shown(report, args):
+    if not args.quiet:
+        return True
+    if report["status"] not in ("ok", "renews"):
+        return True
+    return args.ask and report["status"] in ASKABLE_STATUSES
+
+
+def print_text_report(reports, duplicates, args, now_seconds):
+    for report in reports:
+        if row_is_shown(report, args):
+            print(report_row(report, now_seconds))
+    for credential, names in sorted(duplicates.items()):
+        print(
+            f"warning: credential {credential} is shared by "
+            f"{', '.join(names)}. A refresh in one profile can log out the other."
+        )
+    sys.stdout.flush()
+
+
+def askable_expiry(reports):
+    """Earliest access expiry (epoch seconds) among credentials that ask."""
+    expiries = [
+        report["access_exp"] / 1000
+        for report in reports
+        if report["status"] in ASKABLE_STATUSES and report["access_exp"]
+    ]
+    return min(expiries) if expiries else None
+
+
+def ask_to_continue(expiry_seconds):
+    deadline = expiry_seconds - RENEWAL_BUFFER_SECONDS
+    print(
+        f"Credential expires at {local_time(expiry_seconds, '%H:%M')}. "
+        f"End this session by {local_time(deadline, '%H:%M')}, "
+        "or a renewal here can log out the owner's copy."
+    )
+    try:
+        answer = input("Continue? [y/N] ").strip().lower()
+    except EOFError:
+        return 11
+    return 0 if answer in ("y", "yes") else 11
+
+
 def main():
     global MARGIN_SECONDS
 
@@ -204,6 +307,7 @@ def main():
     parser.add_argument("profiles", nargs="*")
     parser.add_argument("--margin-hours", type=float, default=1.0)
     parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--ask", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
@@ -238,29 +342,29 @@ def main():
         credential: names for credential, names in seen.items() if len(names) > 1
     }
 
+    code = gate_exit(reports)
+    expiry_seconds = askable_expiry(reports) if args.ask and code != 11 else None
+    no_terminal = expiry_seconds is not None and not sys.stdin.isatty()
+
+    if no_terminal:
+        print(
+            "Credential expires soon; not launching from a non-interactive shell.",
+            file=sys.stderr,
+            flush=True,
+        )
+
     if args.json:
         print(json.dumps({"profiles": reports, "duplicates": duplicates}, indent=2))
     else:
-        for report in reports:
-            line = (
-                f"{report['name']:<18} {report['status']:<12} "
-                f"access {describe(report['access_exp'], now_ms)} "
-                f"refresh-exp {describe(report['refresh_exp'], now_ms)} "
-                f"source {report['source'] or 'none'} "
-                f"credential {report['credential'] or 'none'}"
-            )
-            if report["detail"]:
-                line += f"  ({report['detail']})"
-            if not args.quiet or report["status"] not in ("ok", "renews"):
-                print(line)
+        print_text_report(reports, duplicates, args, now_ms / 1000)
 
-        for credential, names in sorted(duplicates.items()):
-            print(
-                f"warning: credential {credential} is shared by "
-                f"{', '.join(names)}. A refresh in one profile can log out the other."
-            )
+    if args.ask:
+        if code == 11 or no_terminal:
+            return 11
+        if expiry_seconds is None:
+            return 0
+        return ask_to_continue(expiry_seconds)
 
-    code = gate_exit(reports)
     if args.gate and code == 10:
         return 0
     return code

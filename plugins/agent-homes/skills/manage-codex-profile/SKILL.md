@@ -129,9 +129,18 @@ Config mode never reads or moves `auth.json`.
 credentials across every `~/.codex*` home.
 
 ```
-codex-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--quiet] [--json]
+codex-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--ask] [--quiet] [--json]
 ```
 
+Each home prints one row. The columns match `claude-profile-check`, so mixed
+output lines up:
+
+```
+.codex-work     ok        12-22 20:36  84h59m   0123abcd4567 chatgpt
+```
+
+- Columns: profile, status, expiry (local time), time left, credential id, detail.
+- The detail column holds the auth mode.
 - Default margin: 24 hours.
 - Exit `0` usable, `10` expiring, `11` expired or missing.
 - `--gate` lets an expiring credential pass, so a launch wrapper warns but still starts.

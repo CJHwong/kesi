@@ -13,6 +13,10 @@ Options:
   --quiet            Print warnings and failures only.
   --json             Print a machine-readable report.
 
+Each text row has fixed columns (the same columns as claude-profile-check):
+
+  PROFILE (15)  STATUS (9)  EXPIRES (12, local time)  LEFT (8)  CREDENTIAL  DETAIL
+
 The check is read-only. It never refreshes a token. Launching Codex after the
 check is what can trigger a refresh, and for a copied credential that rotation
 can log out the source. --ask exists to make that an explicit choice.
@@ -54,26 +58,41 @@ def jwt_claims(token):
         return {}
 
 
-def utc_time(epoch):
-    if not epoch:
-        return "unknown"
-    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+# Shared with claude-profile-check. Keep both copies the same.
+COLUMN_WIDTHS = (20, 9, 12, 8, 12)
 
 
-def human_delta(seconds):
-    hours, minutes = divmod(int(seconds) // 60, 60)
-    if hours:
-        return f"{hours}h"
-    return f"{minutes}m"
+def local_time(epoch_seconds, pattern="%m-%d %H:%M"):
+    if not epoch_seconds:
+        return "-"
+    return datetime.datetime.fromtimestamp(epoch_seconds).strftime(pattern)
 
 
-def describe(epoch, now):
-    if not epoch:
-        return "unknown"
-    delta = int(epoch - now)
-    if delta < 0:
-        return f"{utc_time(epoch)} (expired {human_delta(-delta)} ago)"
-    return f"{utc_time(epoch)} ({human_delta(delta)} left)"
+def time_left(epoch_seconds, now_seconds):
+    if not epoch_seconds:
+        return "-"
+    remaining = int(epoch_seconds - now_seconds)
+    if remaining < 0:
+        return "expired"
+    hours, minutes = divmod(remaining // 60, 60)
+    return f"{hours}h{minutes:02d}m"
+
+
+def format_row(name, status, expires, left, credential, detail):
+    cells = [name, status, expires, left, credential]
+    padded = [f"{cell:<{width}}" for cell, width in zip(cells, COLUMN_WIDTHS)]
+    return " ".join(padded + [detail]).rstrip()
+
+
+def report_row(report, now_seconds):
+    return format_row(
+        report["name"],
+        report["status"],
+        local_time(report["access_exp"]),
+        time_left(report["access_exp"], now_seconds),
+        report["credential"] or "none",
+        report["detail"],
+    )
 
 
 def read_home(home, now):
@@ -202,13 +221,7 @@ def main():
         print(json.dumps({"profiles": reports, "duplicates": duplicates}, indent=2))
     else:
         for report in reports:
-            line = (
-                f"{report['name']:<16} {report['status']:<10} "
-                f"access {describe(report['access_exp'], now)} "
-                f"credential {report['credential'] or 'none'}"
-            )
-            if report["detail"]:
-                line += f"  ({report['detail']})"
+            line = report_row(report, now)
             if not args.quiet or report["status"] != "ok":
                 print(line)
 

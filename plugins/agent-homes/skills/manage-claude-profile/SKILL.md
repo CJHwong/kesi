@@ -341,14 +341,42 @@ Read-only inventory across profiles. It reports the access expiry, the
 refresh-token hard expiry, the credential source, and duplicate credentials.
 
 ```
-claude-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--quiet] [--json]
+claude-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--ask] [--quiet] [--json]
 ```
 
+Each profile prints one row. The columns match `codex-profile-check`, so mixed
+output lines up:
+
+```
+.claude-work    ok        12-19 11:43  4h06m    0123abcd4567 source keychain, refresh-exp 01-08
+.claude-spare   expired   12-19 06:36  expired  89abcdef0123 source token.json, refresh-exp 12-31
+```
+
+- Columns: profile, status, expiry (local time), time left, credential id, detail.
+- The detail column holds the source and the refresh-token hard expiry (date only).
+- The status `hard-expired` prints as `hard-exp`, so it fits its column. `--json` keeps the full word.
 - Default margin: 1 hour.
 - Exit `0` usable, `10` expiring, `11` expired or missing.
 - A Keychain credential past its access expiry shows `renews`, because Claude Code renews it on use. A `token.json` or env token shows `expired`, because nothing renews it.
+- The source shows `keychain` when this profile's Keychain entry holds the same refresh token as `token.json`. The check only reads the Keychain and never prints a token.
 - The credential id is a hash of the refresh token. Two profiles with the same id share one credential, and a refresh in one can log out the other.
 - No token and no email are printed.
+
+`--ask` asks before every launch that has a usable credential. A Claude access
+token lives at most about 8 hours. A check at launch cannot stop a renewal that
+happens later inside the session. For a credential carried from another
+machine, a renewal rotates the refresh token and logs out the owner. So the
+prompt gives the expiry and a deadline (the expiry minus 15 minutes):
+
+```
+Credential expires at 11:43. End this session by 11:28, or a renewal here can log out the owner's copy.
+Continue? [y/N]
+```
+
+- Answer `y` or `yes`, then Enter, to continue (exit `0`). Any other answer exits `11`.
+- An expired or missing credential exits `11` with no prompt.
+- In a non-interactive shell, the check prints `Credential expires soon; not launching from a non-interactive shell.`, then the row, and exits `11`.
+- A `renews` credential and an env token have no known expiry to show, so they pass without a prompt.
 
 Auth mode runs the check after it writes a credential. The sync script then
 offers a launch function instead of an alias:

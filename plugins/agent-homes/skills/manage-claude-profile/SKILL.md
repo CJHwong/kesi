@@ -348,8 +348,8 @@ Each profile prints one row. The columns match `codex-profile-check`, so mixed
 output lines up:
 
 ```
-.claude-work    ok        12-19 11:43  4h06m    0123abcd4567 source keychain, refresh-exp 01-08
-.claude-spare   expired   12-19 06:36  expired  89abcdef0123 source token.json, refresh-exp 12-31
+.claude-work         ok        12-19 11:43  4h06m    0123abcd4567 source keychain, refresh-exp 01-08
+.claude-spare        expired   12-19 06:36  expired  89abcdef0123 source token.json, refresh-exp 12-31
 ```
 
 - Columns: profile, status, expiry (local time), time left, credential id, detail.
@@ -441,9 +441,9 @@ target keeps its link, and the script writes the real file.
 At the end the script prints one table for the updated profiles:
 
 ```
-PROFILE         STATUS    EXPIRES      LEFT     CREDENTIAL
-.codex-work     ok        12-23 04:42  85h4m    0123abcd4567
-.claude-work    ok        12-19 19:57  4h19m    89abcdef0123
+PROFILE              STATUS    EXPIRES      LEFT     CREDENTIAL
+.codex-work          ok        12-23 04:42  85h04m   0123abcd4567
+.claude-work         ok        12-19 19:57  4h19m    89abcdef0123
 ```
 
 `EXPIRES` is local time. The script never prints a token.
@@ -484,6 +484,12 @@ is the most durable.
 `token.json`. Run config mode against it to add your tooling. Never run auth
 mode on it, which would overwrite their credential with yours and silently move
 their work onto your account. If the token has expired, run the refresh script.
+
+**Resuming a session that another account started.** Profiles that share
+`projects` see each other's sessions, but each transcript records the account
+that owns it. A resume on another account shows a dialog that offers only a
+copy, which leaves two near-identical transcripts. To move the session instead,
+follow `references/session-ownership.md`.
 
 **A token that stopped working.** Run `claude-profile-refresh <dir> --check`
 first. An expired token with a `refreshToken` present renews. A missing
@@ -569,6 +575,36 @@ to a second store on the same machine.
 So two people, or two profiles, cannot share one credential and both keep
 working. The only arrangement where every side renews independently is a
 separate login per profile. Everything else is a race with a loser.
+
+### A launch check covers the launch, not the session
+
+A launch function can refuse an expired credential and ask before an expiring
+one. It cannot stop a renewal later. Claude Code renews inside the running
+session, at the first request after the access token expires. No check runs at
+that moment.
+
+A Codex profile mostly gets away with a launch check. Its access token lives for
+days, and `codex-profile-check --ask` asks only inside a 24-hour margin. A
+session started without a prompt has at least 24 hours before it can renew.
+
+A Claude access token lives at most about 8 hours. Example, with a token that
+expires at 16:43:
+
+1. 12:30: the launch check passes. The token has 4 hours left.
+2. 16:43: the token expires while the session is still open.
+3. If Claude Code owns the credential, it renews and rotates the refresh token.
+   Every other copy, including the owner's, stops working.
+
+A launch margin cannot fix this, because no Claude token holds more than 8 hours.
+Two setups are safe:
+
+- Pass the token in the environment. Claude Code never renews it, so a session
+  past the expiry gets a 401 and stops. Nothing rotates. The banner reads "API
+  Usage Billing".
+- Let Claude Code own the credential, and end every session before the expiry.
+  `claude-profile-check --ask` prints the expiry and a deadline 15 minutes
+  before it on every launch. Sessions started some other way, such as a resume
+  from another tool, show no deadline.
 
 ## Things that will bite you
 

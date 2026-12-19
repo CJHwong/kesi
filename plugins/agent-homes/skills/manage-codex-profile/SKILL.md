@@ -141,7 +141,7 @@ Each home prints one row. The columns match `claude-profile-check`, so mixed
 output lines up:
 
 ```
-.codex-work     ok        12-22 20:36  84h59m   0123abcd4567 chatgpt
+.codex-work          ok        12-22 20:36  84h59m   0123abcd4567 chatgpt
 ```
 
 - Columns: profile, status, expiry (local time), time left, credential id, detail.

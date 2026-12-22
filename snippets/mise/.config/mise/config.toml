@@ -1,5 +1,7 @@
 [tools]
-node = "lts"
+# An exact version, so every machine runs the same Node. "lts" moves to a new
+# version when one is released. Raise this by hand.
+node = "26.15.1"
 python = "3.11"
 
 [settings]

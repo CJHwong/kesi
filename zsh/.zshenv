@@ -16,3 +16,7 @@ for brew_prefix in /opt/homebrew /home/linuxbrew/.linuxbrew; do
   break
 done
 unset brew_prefix
+
+# Ask command-line tools not to send usage data. Only tools that support this
+# shared convention obey it. It is here so that scripts get it too.
+export DO_NOT_TRACK=1

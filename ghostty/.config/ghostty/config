@@ -12,3 +12,4 @@ cursor-style-blink = true
 # Uncomment for a translucent window.
 # background-opacity = 0.92
 # background-blur-radius = 20
+keybind = cmd+shift+u=copy_url_to_clipboard

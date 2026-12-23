@@ -6,11 +6,13 @@
 """Draw every pose, then write ../hooks/art.ts and, on request, a preview image.
 
 Usage: build.py [--preview poses.png] [--check]
+       build.py --module work --preview work.png   (one module; art.ts stays as it is)
 
 --check writes nothing and exits 1 when art.ts differs from the drawings.
 """
 
 import argparse
+import importlib
 import pathlib
 import sys
 
@@ -37,7 +39,16 @@ SHADES = {
     tricks.MUG: "mug",
     tricks.RED: "laser",
     tricks.STINK: "stink",
+    tricks.MOUSE: "mouse",
+    shapes.PAPER: "paper",
+    shapes.GOLD: "gold",
+    shapes.STEEL: "steel",
+    shapes.LEAF: "leaf",
+    shapes.SKY: "sky",
+    shapes.FLAME: "flame",
 }
+# Each module holds the poses of one kind of scene, as POSES.
+MODULES = ("shapes", "tricks", "work", "news", "company", "play", "seasons")
 HEADER = """import type { Pose } from '../types'
 import type { Shade } from './coats'
 
@@ -102,16 +113,30 @@ def write_preview(poses, path):
     sheet.save(path)
 
 
+def poses_of(modules):
+    poses = {}
+    for name in modules:
+        added = importlib.import_module(name).POSES
+        twice = poses.keys() & added.keys()
+        if twice:
+            sys.exit(f"{name}.py names a pose again: {', '.join(sorted(twice))}")
+        poses |= added
+    return poses
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--preview", metavar="FILE")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--module", choices=MODULES)
     options = parser.parse_args()
-    poses = {**shapes.POSES, **tricks.POSES}
+    poses = poses_of([options.module] if options.module else MODULES)
     text = art_text(poses)
 
     if options.preview:
         write_preview(poses, options.preview)
+    if options.module:
+        return
     if options.check:
         sys.exit(0 if ART_FILE.read_text() == text else "art.ts differs from the drawings")
     ART_FILE.write_text(text)

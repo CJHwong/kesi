@@ -1,83 +1,5 @@
-import type { Look, Pose } from '../types'
-
-export type Step = Look & { ms: number }
-
-export const WIDTH = 26
-const STRIDE = 2
-const LEAP = 5
-const STEP_MS = 180
-const LEAP_MS = 110
-
-// The small cat has a face only, so a pose that changes his face names it here.
-const FACES: Partial<Record<Pose, string>> = {
-  blink: '(-.-)',
-  happy: '(^.^)',
-  left: '(<.<)',
-  right: '(>.>)',
-  hurt: '(>.<)',
-  stretch: '(-o-)',
-  yawn: '(-O-)',
-  strain1: '(>_<)',
-  strain2: '(>.<)',
-  plop: '(-.-)',
-  scratch1: '(-.-)',
-  scratch2: '(>.<)',
-  lick1: '(-.-)',
-  lick2: '(^q^)',
-  knead1: '(^.^)',
-  knead2: '(^-^)',
-  cute1: '(o w o)',
-  cute2: '(O w O)',
-  badLeft: '(¬_¬)',
-  badRight: '(¬_¬)',
-  badSmirk: '(¬‿¬)',
-  badBrow: '(¬‿~)',
-  box: '[___]',
-  boxEars: '[^_^]',
-  boxEyes: '[o.o]',
-  boxLeft: '[<.<]',
-  boxRight: '[>.>]',
-  hack1: '(-_-)',
-  hack2: '(>O<)',
-  mug: '(>.>)',
-  mugPaw: '(>.>)',
-  rear1: '( * )',
-  rear2: '( * )',
-}
-
-function step(pose: Pose, ms: number, says = '', shift = 0): Step {
-  return { pose, face: FACES[pose] ?? '(o.o)', says, shift, ms }
-}
-
-// Plays the poses in turn until `count` steps are done.
-function loop(poses: Pose[], count: number, ms: number, says = ''): Step[] {
-  return Array.from({ length: count }, (_, index) =>
-    step(poses[index % poses.length] ?? 'calm', ms, says),
-  )
-}
-
-type Path = { from: number; to: number; stride: number; ms: number }
-
-function move(poses: Pose[], { from, to, stride, ms }: Path): Step[] {
-  const count = Math.ceil(Math.abs(to - from) / stride)
-  const direction = Math.sign(to - from)
-
-  return Array.from({ length: count + 1 }, (_, index) => {
-    const way = Math.min(index * stride, Math.abs(to - from))
-
-    return step(poses[index % poses.length] ?? 'calm', ms, '', from + direction * way)
-  })
-}
-
-const STEPS: Pose[] = ['walk1', 'walk2', 'walk3', 'walk4']
-const STEPS_LEFT: Pose[] = ['walk1L', 'walk2L', 'walk3L', 'walk4L']
-const LEAPS: Pose[] = ['run1', 'run2']
-const LEAPS_LEFT: Pose[] = ['run1L', 'run2L']
-const walk = (poses: Pose[], from: number, to: number) =>
-  move(poses, { from, to, stride: STRIDE, ms: STEP_MS })
-const run = (poses: Pose[], from: number, to: number) =>
-  move(poses, { from, to, stride: LEAP, ms: LEAP_MS })
-const away = (ms: number) => step('calm', ms, '', WIDTH)
+import { away, LEAP_MS, LEAPS, LEAPS_LEFT, loop, run, step, STEPS, STEPS_LEFT, walk, WIDTH } from './steps'
+import type { Step } from './steps'
 
 // He may speak only where the first row leaves room; a test checks every step.
 export const TRICKS = {
@@ -134,7 +56,9 @@ export const TRICKS = {
     step('hairball', 2200, 'for you'),
   ],
   hunt: [
-    ...loop(['stalk1', 'stalk2'], 12, 170),
+    ...loop(['stalk1', 'stalk2'], 4, 300),
+    ...loop(['wiggle1', 'wiggle2'], 14, 130, 'wiggle'),
+    step('wiggle1', 500),
     step('pounce', 350),
     step('left', 700, 'where'),
     step('right', 700, 'where'),
@@ -165,8 +89,32 @@ export const TRICKS = {
     step('box', 1200),
     step('boxEyes', 1200, 'no.'),
   ],
+  butterfly: [
+    ...loop(['butterfly1', 'butterfly2'], 10, 320),
+    step('butterfly3', 2600, "don't move"),
+    ...loop(['butterfly1', 'butterfly2'], 4, 260, 'come back'),
+  ],
+  yarn: [
+    ...loop(['yarn1', 'yarn2'], 10, 280),
+    step('yarn3', 2400, 'I meant that'),
+  ],
+  chase: [...loop(['chase1', 'chase2', 'chase3', 'chase4'], 20, 130), step('blink', 900, 'dizzy')],
+  loaf: loop(['loaf1', 'loaf2'], 10, 900, 'loaf'),
+  fish: loop(['fish1', 'fish1', 'fish2', 'fish2'], 14, 550, 'dinner?'),
+  keyboard: [step('sit1', 1200), step('sit2', 300), step('sit1', 700), step('sit2', 300), step('sit1', 2200, 'helping')],
+  slow: [step('slow1', 900), step('slow2', 1300), step('slow1', 700), step('happy', 1200, 'I like you')],
+  sneeze: [step('sneeze1', 900, 'ah'), step('sneeze1', 500, 'ah ah'), step('sneeze2', 700, 'tchoo'), step('blink', 700)],
+  bat: loop(['bat1', 'bat2'], 12, 300, 'got you'),
   butt: loop(['rear1', 'rear2'], 6, 500, 'enjoy').map(rear => ({ ...rear, shift: -7 })),
 } satisfies Record<string, Step[]>
+
+// How a background task ended. Never dealt as a trick: a mouse always means news.
+export const CATCHES = {
+  caught: [step('holePeek', 700, 'shh'), ...loop(['aim1', 'aim2'], 12, 130), step('aim1', 400), step('pounce', 350), ...loop(['caught1', 'caught2'], 24, 500, 'got it')],
+  escaped: [...loop(['hack1', 'hack2'], 6, 240, 'hck'), step('hairball', 12_000, 'it failed')],
+} satisfies Record<string, Step[]>
+
+export const HOLE_PREVIEW: Step[] = loop(['hole1', 'hole2'], 6, 600, '1 running')
 
 export type Trick = keyof typeof TRICKS
 

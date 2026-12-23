@@ -1,6 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type {
   BoxProps,
+  ButtonProps,
   ElementConstructor,
   EngineInterface,
   Register,
@@ -14,11 +15,16 @@ import type { Run } from './art'
 import { COAT_NAMES, coatAfter, COATS, isCoat } from './coats'
 import { Deck, grumble, nameOf, topicOf } from './grumbles'
 import type { Topic } from './grumbles'
-import { isFreeToPlay, lookOf, NAP_AFTER_MS, reactionTo } from './mood'
+import { isFreeToPlay, isTestCommand, lookOf, NAP_AFTER_MS, reactionTo } from './mood'
 import type { Moment, Reaction } from './mood'
+import { EVENT_SHOW, FEELINGS, greeting, MOMENTS, NEWS, PETTINGS } from './scenes'
+import { dayOf, feelingOf, isQuestion, newsOf } from './senses'
 import { addSpeech, slide } from './stage'
-import { isTrick, SHOW, TRICK_NAMES, TRICKS, WIDTH } from './tricks'
-import type { Step, Trick } from './tricks'
+import { WIDTH } from './steps'
+import type { Step } from './steps'
+import { CATCHES, HOLE_PREVIEW, isTrick, SHOW, TRICK_NAMES, TRICKS } from './tricks'
+import type { Trick } from './tricks'
+import { endingOf, endingsIn, taskStartedBy } from './watch'
 
 const HIDDEN_KEY = 'isHidden'
 const SIDE_KEY = 'side'
@@ -27,6 +33,10 @@ const QUIET_KEY = 'isQuiet'
 const TICK_MS = 1500
 const REACTION_MS = 12_000
 const SMALL_WIDTH = 12
+// A button keeps one column at its left.
+const BUTTON_EDGE = 1
+// A pet after a longer break is the first one again.
+const PET_MEMORY_MS = 15_000
 // The widest row that other mods draw next to him, and the space between.
 const ROWS_WIDTH = 76
 const GAP = 2
@@ -46,11 +56,17 @@ const LONG_TURN_MS = 120_000
 // Often enough to be found out, rare enough to forget he does it.
 const TRICK_MIN_MS = 25_000
 const TRICK_SPREAD_MS = 35_000
+const TYPING_MS = 4000
+// One fright a minute: a row of failed commands is not a row of frights.
+const STARTLE_EVERY_MS = 60_000
+// Only a compaction or a cleared conversation empties the context so fast.
+const EMPTIED_PERCENT = 5
 const NIGHT_UNTIL = 6
 const NIGHT_CHANCE = 0.25
 type Size = 'big' | 'small'
 type Elements = {
   Box: ElementConstructor<BoxProps>
+  Button: ElementConstructor<ButtonProps>
   Text: ElementConstructor<TextProps>
 }
 
@@ -61,6 +77,18 @@ let turnStartedAt = 0
 let lineSaidAt = -Infinity
 const deck = new Deck(Math.random)
 const topicCounts = new Map<Topic, number>()
+const runningTasks = new Set<string>()
+// Agents that are out: by id once they run in the background, else by call.
+const kittensOut = new Set<string>()
+let callCount = 0
+let topicNow: Topic = 'start'
+// Claude's reply asked something. A dialog hides her, so she skips those.
+let isAsking = false
+let typingUntil = 0
+let contextBefore = 0
+let startledAt = -Infinity
+let petCount = 0
+let pettedAt = -Infinity
 let nextTrickAt = Infinity
 let stepsLeft: Step[] = []
 let stepTimer: { cancel: () => void } | null = null
@@ -113,6 +141,17 @@ function catOf({ Box, Text }: Elements, look: Look, size: Size, coat: Coat): Ren
         <Text wrap="truncate-end">{draw(row)}</Text>
       ))}
     </Box>
+  )
+}
+
+// A click on her is a pet.
+function petButton($: EngineInterface, elements: Elements, cat: RenderElement): RenderElement {
+  const { Button } = elements
+
+  return (
+    <Button key="pet" label="Pet Maomao" plain onPress={() => pet($)}>
+      {cat}
+    </Button>
   )
 }
 
@@ -203,16 +242,48 @@ async function playStep($: EngineInterface): Promise<void> {
   })
 }
 
+async function pet($: EngineInterface): Promise<void> {
+  const now = await $.clock.now()
+  petCount = now - pettedAt < PET_MEMORY_MS ? petCount + 1 : 0
+  pettedAt = now
+  await play($, PETTINGS[petCount % PETTINGS.length] ?? [])
+}
+
+// Nobody waits for this: a key must never be slow because of her.
+async function noticeTyping($: EngineInterface): Promise<void> {
+  const now = await $.clock.now()
+  const wasTyping = now < typingUntil
+  typingUntil = now + TYPING_MS
+
+  if (isWorking) {
+    return
+  }
+
+  lastActiveAt = now
+
+  if (!wasTyping) {
+    await refreshLook($)
+  }
+}
+
 async function momentOf($: EngineInterface): Promise<Moment> {
   const now = await $.clock.now()
-  const { context } = await $.session.usage()
+  const { context, rateLimits } = await $.session.usage()
+  const date = new Date(now)
 
   return {
     reaction: reaction !== null && now < reaction.until ? reaction.kind : null,
     isWorking,
+    topic: topicNow,
+    isAsking,
+    isTyping: now < typingUntil,
     idleMs: now - lastActiveAt,
     contextPercent: context.percent ?? 0,
-    hour: new Date(now).getHours(),
+    limitPercent: Math.max(0, ...rateLimits.map(({ percentUsed }) => percentUsed)),
+    tasks: runningTasks.size,
+    kittens: kittensOut.size,
+    hour: date.getHours(),
+    day: dayOf(date),
     tick,
   }
 }
@@ -224,6 +295,14 @@ async function refreshLook($: EngineInterface): Promise<void> {
 
   tick += 1
   const moment = await momentOf($)
+  const isEmptied = contextBefore - moment.contextPercent >= EMPTIED_PERCENT
+  contextBefore = moment.contextPercent
+
+  if (isEmptied) {
+    await play($, MOMENTS.poured)
+    return
+  }
+
   const isDue = (await $.clock.now()) >= nextTrickAt
 
   if (isDue && isFreeToPlay(moment) && !(await read($, hiddenAtom))) {
@@ -235,12 +314,103 @@ async function refreshLook($: EngineInterface): Promise<void> {
   await show($, lookOf(moment))
 }
 
+// Only tasks she saw start: after a reload she no longer knows the older ones.
+async function taskEnded($: EngineInterface, text: string): Promise<void> {
+  const endings = endingsIn(text)
+  const commands = endings.filter(({ id }) => runningTasks.delete(id))
+  const kittens = endings.filter(({ id }) => kittensOut.delete(id))
+  const catching = endingOf(commands.map(({ status }) => status))
+  const homecoming = endingOf(kittens.map(({ status }) => status))
+
+  if (catching !== null) {
+    await play($, CATCHES[catching])
+    return
+  }
+
+  if (homecoming !== null) {
+    await play($, homecoming === 'caught' ? MOMENTS.home : MOMENTS.lost)
+  }
+}
+
+type Outcome = { tool: string; command: string; topic: Topic; result: unknown; isError: boolean }
+
+async function afterCall($: EngineInterface, outcome: Outcome): Promise<void> {
+  const { tool, command, topic, result, isError } = outcome
+  const id = taskStartedBy(tool, result)
+
+  if (id !== null) {
+    const waitingFor = tool === 'Agent' ? kittensOut : runningTasks
+    waitingFor.add(id)
+    await refreshLook($)
+    return
+  }
+
+  if (tool === 'SendMessage' && !isError) {
+    await play($, MOMENTS.letter)
+    return
+  }
+
+  // A test run has its own reaction, and a background command has no news yet.
+  const news = tool === 'Bash' && !isTestCommand(command) ? newsOf(topic, command, isError) : null
+  const now = await $.clock.now()
+  const isOneFrightTooMany = news === 'error' && now - startledAt < STARTLE_EVERY_MS
+
+  if (news === null || isOneFrightTooMany) {
+    return
+  }
+
+  startledAt = news === 'error' ? now : startledAt
+  await play($, NEWS[news])
+}
+
+// An agent's call lasts as long as the agent, so a kitten is out meanwhile.
+async function during<Result>(
+  $: EngineInterface,
+  tool: string,
+  run: () => Promise<Result>,
+): Promise<Result> {
+  if (tool !== 'Agent') {
+    return run()
+  }
+
+  const kitten = `call ${(callCount += 1)}`
+  kittensOut.add(kitten)
+  setSteps([])
+  void refreshLook($).catch(() => undefined)
+
+  try {
+    return await run()
+  } finally {
+    kittensOut.delete(kitten)
+  }
+}
+
+async function turnEnded($: EngineInterface, reason: string): Promise<void> {
+  if (reason === 'aborted') {
+    await play($, MOMENTS.stopped)
+    return
+  }
+
+  if (reason !== 'answer') {
+    await play($, MOMENTS.broken)
+    return
+  }
+
+  const isLong = lastActiveAt - turnStartedAt >= LONG_TURN_MS
+  const isNewsOn = stepsLeft.length > 0 || (reaction !== null && lastActiveAt < reaction.until)
+
+  // Fresh news, such as failed tests, is the better end of a long turn.
+  if (isLong && !isNewsOn) {
+    await play($, MOMENTS.finished)
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'maomao',
       description: 'Pet, move or hide the cat, ask for a trick, or stop the reviews',
-      argumentHint: `[coat ${COAT_NAMES.join(' | ')}] [left | right | hide | show | quiet | talk | all | ${TRICK_NAMES.join(' | ')}]`,
+      argumentHint: `[coat ${COAT_NAMES.join(' | ')}] [left | right | hide | show | quiet | talk | all | events | mouse | ${TRICK_NAMES.join(' | ')}]`,
       immediate: true,
     })
     lastActiveAt = await $.clock.now()
@@ -255,6 +425,7 @@ export const register: Register = on => {
     await planTrick($)
     $.clock.every(TICK_MS, () => refreshLook($))
     $.clock.every(TICK_MS, () => fillSilence($))
+    await play($, greeting(new Date(lastActiveAt).getHours()))
 
     return next(e)
   })
@@ -302,10 +473,22 @@ export const register: Register = on => {
       return { text: `Maomao wears ${coat}.`, isTextDisplayOnly: true }
     }
 
+    if (action === 'mouse') {
+      await play($, [...HOLE_PREVIEW, ...CATCHES.caught])
+
+      return { text: 'Maomao shows you how it is done.', isTextDisplayOnly: true }
+    }
+
     if (action === 'all') {
       await play($, SHOW)
 
       return { text: 'Maomao does the whole show.', isTextDisplayOnly: true }
+    }
+
+    if (action === 'events') {
+      await play($, EVENT_SHOW)
+
+      return { text: 'Maomao shows what she notices.', isTextDisplayOnly: true }
     }
 
     if (isTrick(action)) {
@@ -314,7 +497,7 @@ export const register: Register = on => {
       return { text: 'Maomao was going to do that anyway.', isTextDisplayOnly: true }
     }
 
-    await react($, 'petted')
+    await pet($)
 
     return { text: 'Maomao purrs.', isTextDisplayOnly: true }
   })
@@ -324,6 +507,8 @@ export const register: Register = on => {
       turnStartedAt = await $.clock.now()
       const wasNapping = !isWorking && turnStartedAt - lastActiveAt >= NAP_AFTER_MS
       isWorking = true
+      isAsking = false
+      topicNow = 'start'
       lineSaidAt = -Infinity
       topicCounts.clear()
       await say($, 'start')
@@ -341,21 +526,75 @@ export const register: Register = on => {
       isWorking = false
       await update($, lineAtom, () => null)
       lastActiveAt = await $.clock.now()
+      isAsking = e.reason === 'answer' && isQuestion(e.answer)
+      await turnEnded($, e.reason)
     }
 
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      const { command, file_path: path } = { ...e } as Record<string, unknown>
-      const topic = topicOf(e.tool, typeof command === 'string' ? command : '')
-      topicCounts.set(topic, (topicCounts.get(topic) ?? 0) + 1)
-      await say($, topic, nameOf(path))
+    if (e.agentId !== undefined) {
+      return next(e)
+    }
+
+    const { command, file_path: path } = { ...e } as Record<string, unknown>
+    const words = typeof command === 'string' ? command : ''
+    const topic = topicOf(e.tool, words)
+    topicNow = topic
+    topicCounts.set(topic, (topicCounts.get(topic) ?? 0) + 1)
+    await say($, topic, nameOf(path))
+    const ran = await during($, e.tool, () => next(e))
+    const { result, isError = false } = ran
+    await afterCall($, { tool: e.tool, command: words, topic, result, isError })
+
+    return ran
+    // A joke must never cost a tool call. After one ran, next returns its result.
+  }).catch(($, e, next) => next(e))
+
+  // A stopped task sends no notice of its own.
+  on('tool.call', { tool: 'TaskStop' }, async ($, e, next) => {
+    const ran = await next(e)
+    const { task_id: id } = { ...e } as Record<string, unknown>
+
+    if (typeof id === 'string' && ran.isError !== true) {
+      runningTasks.delete(id)
+      kittensOut.delete(id)
+      await refreshLook($)
+    }
+
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'task-notification') {
+      await taskEnded($, e.text)
+    }
+
+    const feeling = e.origin.kind === 'composer' && !e.command ? feelingOf(e.text) : null
+
+    if (feeling !== null) {
+      await play($, FEELINGS[feeling])
     }
 
     return next(e)
-    // A joke must never cost a tool call.
+    // Nor may she hold back a message.
+  }).catch(($, e, next) => next(e))
+
+  // Somebody types. She sees that, never what.
+  on('prompt.edit', async ($, e, next) => {
+    void noticeTyping($).catch(() => undefined)
+
+    return next(e)
+    // A key must never be lost.
+  }).catch(($, e, next) => next(e))
+
+  on('session.receive', async ($, e, next) => {
+    if (e.origin.kind === 'peer') {
+      await play($, MOMENTS.letter)
+    }
+
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   // The engine's own messages, such as a retry, are news: they stay.
@@ -387,7 +626,7 @@ export const register: Register = on => {
     const isHidden = await read($, hiddenAtom)
     const side = await read($, sideAtom)
     const taken = e.props.rows.length > 0 ? ROWS_WIDTH + GAP : 0
-    const size = sizeFor(e.props.bodyColumns - taken)
+    const size = sizeFor(e.props.bodyColumns - taken - BUTTON_EDGE)
 
     if (isHidden || side !== 'left' || e.props.hasSurvey || size === null) {
       return next(e)
@@ -400,7 +639,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="row" alignItems="flex-end" columnGap={GAP}>
-        {catOf(elements, look, size, coat)}
+        {petButton($, elements, catOf(elements, look, size, coat))}
         <Box flexDirection="column" flexShrink={1}>
           {await next(e)}
         </Box>
@@ -420,6 +659,7 @@ export const register: Register = on => {
     const look = await read($, lookAtom)
     const coat = await read($, coatAtom)
 
+    // This slot takes no buttons, so here only the command pets her.
     return catOf($.ui.resolve(e), look, size, coat)
   })
 }

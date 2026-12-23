@@ -11,6 +11,13 @@ const PROPS = {
   mug: '#d73c32',
   laser: '#ff0000',
   stink: '#5faf00',
+  mouse: '#b2b2b2',
+  paper: '#eeeeee',
+  gold: '#ffd700',
+  steel: '#8787af',
+  leaf: '#5faf5f',
+  sky: '#5fafd7',
+  flame: '#ff8700',
 }
 const TABBY = {
   fur: '#9b7a48',

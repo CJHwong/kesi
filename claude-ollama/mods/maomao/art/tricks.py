@@ -358,6 +358,24 @@ def stalk(k):
     )
 
 
+# Before the jump: chest on the floor, rear up. Only the rear sways, never the head.
+def wiggle(sway, target):
+    def f(d):
+        target(d)
+        side(
+            d,
+            hip=(12 + sway, 8.6),
+            chest=(27, 15.2),
+            head=(34, 13.4),
+            feet=(11, 17, 32, 35),
+            tail_=((9 + sway, 6), (6 + sway, 4), (5 - sway, 2.5), (8 - sway * 2, 0.8)),
+            eye="wide",
+            thin=4.6,
+        )
+
+    return f
+
+
 def pounce(d):
     side(
         d,
@@ -495,7 +513,65 @@ def bad(gaze, brow, mouth):  # the everyday head: only lids, brows, gaze and mou
     return f
 
 
+MOUSE = (176, 176, 176)
+
+
+def wall(d, x=43):  # a board with a round hole, at the right edge
+    box(d, x, 6.67, 52 - x, 13.33, CARTON)
+    box(d, x, 6.67, 52 - x, 1.33, DUNGL)
+    ell(d, x + 5, 15, 3, 3.6, PUPIL)
+    box(d, x + 2, 15, 6, 5, PUPIL)
+
+
+def mouse_in_wall(d):
+    wall(d)
+    ell(d, 48, 17.6, 2, 2, MOUSE)
+    box(d, 47, 16, 1, 1.33, PUPIL)
+    box(d, 45, 17.33, 1, 1.33, NOSE)
+
+
+def waiting(k, peek=False):  # low in front of the hole; only the tail moves
+    def f(d):
+        (mouse_in_wall if peek else wall)(d)
+        side(
+            d,
+            hip=(12, 12),
+            chest=(27, 14.4),
+            head=(34, 12.6),
+            feet=(12, 16, 30, 33),
+            tail_=((9 + k, 12), (5, 12), (3, 10 - k * 3), (3 + k * 3, 6)),
+            eye="wide" if peek else "open",
+            thin=4.8,
+        )
+
+    return f
+
+
+def caught(k):  # the mouse hangs from her mouth, and its tail swings
+    def f(d):
+        side(
+            d,
+            hip=(12, 10.6),
+            chest=(25, 9.6),
+            head=(33, 7.4),
+            feet=(10, 15, 24, 28),
+            tail_=((10, 9), (5, 9), (3, 6), (5 + k * 2, 2)),
+            eye="shut",
+        )
+        ell(d, 42.6, 13, 4.6, 3, MOUSE)
+        ell(d, 40, 9.8, 1.6, 1.6, MOUSE)
+        box(d, 39, 12, 1, 1.33, PUPIL)
+        line(d, curve((46.6, 13.4), (50, 13.4), (50 - k * 3, 16), (50 - k * 3, 19)), 1.3, NOSE)
+
+    return f
+
+
 T = {
+    "hole1": waiting(0),
+    "hole2": waiting(1),
+    "holePeek": waiting(0, True),
+    "caught1": caught(0),
+    "caught2": caught(1),
     "cute1": cute(0),
     "cute2": cute(1),
     "badLeft": bad("left", 0, "flat"),
@@ -539,6 +615,10 @@ T = {
     "hairball": hairball,
     "stalk1": stalk(0),
     "stalk2": stalk(1),
+    "wiggle1": wiggle(0, dot),
+    "wiggle2": wiggle(4, dot),
+    "aim1": wiggle(0, mouse_in_wall),
+    "aim2": wiggle(4, mouse_in_wall),
     "pounce": pounce,
     "rear1": rear(0),
     "rear2": rear(1),

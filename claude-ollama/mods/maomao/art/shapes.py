@@ -19,6 +19,13 @@ SHADE = (48, 48, 48)
 PUPIL = (28, 28, 28)
 DUNG = (100, 50, 20)
 DUNGL = (160, 76, 20)
+# Props, for the scenes.
+PAPER = (238, 238, 238)
+GOLD = (255, 215, 0)
+STEEL = (135, 135, 175)
+LEAF = (95, 175, 95)
+SKY = (95, 175, 215)
+FLAME = (255, 135, 0)
 
 
 def pts(p):

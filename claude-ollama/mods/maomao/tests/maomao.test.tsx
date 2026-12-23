@@ -7,7 +7,7 @@ import { CLAIMS, Deck, grumble, LINES, nameOf, OPENERS, topicOf, VERDICTS } from
 import { isFreeToPlay, lookOf, reactionTo } from '../hooks/mood'
 import { EVENT_SHOW, greeting, PETTINGS } from '../hooks/scenes'
 import { dayOf, isQuestion, newsOf } from '../hooks/senses'
-import { addSpeech, slide } from '../hooks/stage'
+import { addSpeech, isOut, slide } from '../hooks/stage'
 import { WIDTH } from '../hooks/steps'
 import { CATCHES, HOLE_PREVIEW, SHOW, TRICK_NAMES, TRICKS } from '../hooks/tricks'
 import { endingOf, endingsIn, taskStartedBy } from '../hooks/watch'
@@ -190,6 +190,46 @@ test('he sits left of the rows by default, and the rows stay', async ($, on) => 
   expect(await draw(120, true)).toEqual([false, false, true])
   await $.command.run({ ...TYPED, args: 'right' })
   expect(await draw(120)).toEqual([false, false, true])
+})
+
+test('she can be petted only while she is in sight', async ($, on) => {
+  const clock = standInForEngine(on)
+  on('ui.render', { component: 'AbovePromptList' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+
+    return <Text>the rows</Text>
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(GREETING_MS)
+  const hasButton = async () => {
+    const ui = await $.ui.mount({
+      plugin: 'maomao',
+      component: 'AbovePromptList',
+      surface: 'terminal',
+      props: {
+        rows: [],
+        hasSurvey: false,
+        isCollapsed: false,
+        isWorking: false,
+        maxRows: 12,
+        bodyColumns: 120,
+        scroll: { offset: 0, bodyRows: 11 },
+        view: {},
+      },
+    } as never)
+    const button = await ui.find({ type: 'Button' })
+    await ui.unmount()
+
+    return button !== undefined
+  }
+  expect(await hasButton()).toBe(true)
+
+  await $.command.run({ ...TYPED, args: 'walk' })
+  const way = TRICKS.walk.findIndex(({ pose, shift }) => isOut(POSES[pose], shift, WIDTH))
+  await clock.advance(TRICKS.walk.slice(0, way).reduce((sum, { ms }) => sum + ms, 10))
+  expect(await hasButton()).toBe(false)
+  await clock.advance(10_000)
+  expect(await hasButton()).toBe(true)
 })
 
 const FACTS = { file: 'card.ts', count: 3, minutes: 4, hour: 2 }

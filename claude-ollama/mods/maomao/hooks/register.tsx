@@ -19,7 +19,7 @@ import { isFreeToPlay, isTestCommand, lookOf, NAP_AFTER_MS, reactionTo } from '.
 import type { Moment, Reaction } from './mood'
 import { EVENT_SHOW, FEELINGS, greeting, MOMENTS, NEWS, PETTINGS } from './scenes'
 import { dayOf, isQuestion, newsOf } from './senses'
-import { addSpeech, slide } from './stage'
+import { addSpeech, isOut, slide } from './stage'
 import { stillOf, WIDTH } from './steps'
 import type { Step } from './steps'
 import { CATCHES, HOLE_PREVIEW, isTrick, SHOW, TRICK_NAMES, TRICKS } from './tricks'
@@ -147,6 +147,24 @@ function catOf({ Box, Text }: Elements, look: Look, size: Size, coat: Coat): Ren
       ))}
     </Box>
   )
+}
+
+// A button with nothing to draw shows its label, so there is none while she is out.
+function catOnTheLeft(
+  $: EngineInterface,
+  elements: Elements,
+  look: Look,
+  size: Size,
+  coat: Coat,
+): RenderElement {
+  const { Box } = elements
+  const cat = catOf(elements, look, size, coat)
+
+  if (size === 'big' && look.says === '' && isOut(POSES[look.pose], look.shift, WIDTH)) {
+    return <Box paddingLeft={BUTTON_EDGE}>{cat}</Box>
+  }
+
+  return petButton($, elements, cat)
 }
 
 // A click on her is a pet.
@@ -681,7 +699,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="row" alignItems="flex-end" columnGap={GAP}>
-        {petButton($, elements, catOf(elements, look, size, coat))}
+        {catOnTheLeft($, elements, look, size, coat)}
         <Box flexDirection="column" flexShrink={1}>
           {await next(e)}
         </Box>

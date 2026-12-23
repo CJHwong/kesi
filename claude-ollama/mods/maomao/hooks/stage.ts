@@ -39,6 +39,11 @@ export function slide(row: readonly Run[], shift: number, width: number): Run[] 
   return runsOf(cells.map((_, column): Cell => cells[column - shift] ?? [BLANK]))
 }
 
+// Whether she is behind the edge as a whole.
+export function isOut(rows: readonly (readonly Run[])[], shift: number, width: number): boolean {
+  return rows.every(row => slide(row, shift, width).every(([text]) => text.trim() === ''))
+}
+
 export type Speech = { before: Run[]; says: string; after: Run[] }
 
 // He speaks in the widest gap of the row, next to his ears on either side.

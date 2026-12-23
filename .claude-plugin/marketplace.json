@@ -137,7 +137,7 @@
       "name": "maomao",
       "description": "Mod: a cat beside the prompt that reacts to tests, does tricks and reviews your work.",
       "source": "./claude-ollama/mods/maomao",
-      "version": "0.3.2",
+      "version": "0.3.3",
       "category": "productivity",
       "tags": [
         "mod",

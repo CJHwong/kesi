@@ -89,6 +89,8 @@ export const COATS: Record<Coat, Record<Shade, string>> = {
     cream: '#ffffff',
     belly: '#ffffff',
     eye: '#5faff0',
+    // White paper would vanish in white fur.
+    paper: '#afd7ff',
     nose: '#f0788c',
   },
   pink: {

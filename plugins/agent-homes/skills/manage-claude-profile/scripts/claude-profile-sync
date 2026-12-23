@@ -927,6 +927,23 @@ run_config_mode() {
   fi
 }
 
+# Copy the expiry check to a fixed path and print that path. An installed skill
+# lives in a plugin cache folder whose name carries the version, so a launch
+# function that calls the bundled copy breaks on the next plugin update.
+install_check_command() {
+  local bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  local target="$bin_dir/claude-profile-check"
+  command mkdir -p "$bin_dir" || return 1
+  if command cmp -s "$script_dir/claude-profile-check" "$target"; then
+    printf 'current: %s\n' "$target" >&2
+  else
+    command cp "$script_dir/claude-profile-check" "$target" || return 1
+    command chmod 755 "$target" || return 1
+    printf 'installed: %s\n' "$target" >&2
+  fi
+  printf '%s\n' "$target"
+}
+
 # Install the two parts of the automatic stop: the launcher at a fixed path, and
 # the shell function that every launch function shares.
 install_session_deadline() {
@@ -1013,7 +1030,8 @@ esac
 
 if [[ "$alias_name" =~ ^claude-[[:alnum:]][[:alnum:]_.-]*$ ]]; then
   if ask_yes_no "Emit a launch function that checks expiry first, instead of an alias?" n; then
-    check_path="$(printf '%q' "$script_dir/claude-profile-check")"
+    check_command="$(install_check_command)" || fail "could not install claude-profile-check"
+    check_path="$(printf '%q' "$check_command")"
     target_path="$(printf '%q' "$target_dir")"
     # A copied credential has another owner. A login of its own renews safely.
     stop_default=n

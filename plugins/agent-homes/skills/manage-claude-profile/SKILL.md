@@ -387,10 +387,14 @@ claude-work() {
   # --yes: no prompt, but an expired credential still stops the launch.
   local check=--ask
   [[ $1 == --yes ]] && { check=--gate; shift; }
-  <this-skill-directory>/scripts/claude-profile-check --quiet "$check" ~/profiles/work || return 1
+  ~/.local/bin/claude-profile-check --quiet "$check" ~/profiles/work || return 1
   CLAUDE_CONFIG_DIR=~/profiles/work claude "$@"
 }
 ```
+
+The function calls a copy of the check at `${XDG_BIN_HOME:-~/.local/bin}`, which
+the script writes. The plugin folder is named after its version, so a call into it
+breaks on the next update. Rerun the script after an update to refresh the copy.
 
 By default the function runs `claude-profile-check --ask`. It asks before every
 launch that has a usable credential.
@@ -410,7 +414,7 @@ session ends before the expiry. A Keychain credential renews on use. A carried
 is yes in auth mode and no in config mode. With yes, the last line becomes:
 
 ```sh
-  local expiry=$(<this-skill-directory>/scripts/claude-profile-check --expiry ~/profiles/work)
+  local expiry=$(~/.local/bin/claude-profile-check --expiry ~/profiles/work)
   CLAUDE_CONFIG_DIR=~/profiles/work _run_until_deadline "$expiry" claude "$@"
 ```
 

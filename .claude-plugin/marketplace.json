@@ -110,6 +110,39 @@
         "cuda",
         "inference"
       ]
+    },
+    {
+      "name": "quick-messages",
+      "description": "Mod: saved short messages above the prompt, sent with one key.",
+      "source": "./claude-ollama/mods/quick-messages",
+      "version": "0.2.0",
+      "category": "productivity",
+      "tags": [
+        "mod",
+        "prompt"
+      ]
+    },
+    {
+      "name": "status-card",
+      "description": "Mod: a side panel with the goal, what is done, what is open and what waits for you.",
+      "source": "./claude-ollama/mods/status-card",
+      "version": "0.1.0",
+      "category": "productivity",
+      "tags": [
+        "mod",
+        "status"
+      ]
+    },
+    {
+      "name": "maomao",
+      "description": "Mod: a cat beside the prompt that reacts to tests, does tricks and reviews your work.",
+      "source": "./claude-ollama/mods/maomao",
+      "version": "0.1.0",
+      "category": "productivity",
+      "tags": [
+        "mod",
+        "cat"
+      ]
     }
   ]
 }

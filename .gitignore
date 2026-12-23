@@ -16,3 +16,5 @@ __pycache__/
 **/.gitconfig.local
 **/mosh-tailcat/address
 .ruff_cache/
+# Claude Code writes its own types here. One file lists the tools of your session.
+/claude-ollama/mods/*/.claude-plugin/types/

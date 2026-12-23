@@ -91,6 +91,19 @@ plugins/<plugin>/skills/<skill>/SKILL.md
   to them relative to the skill folder. Private inputs stay outside the repo,
   behind a placeholder that `evals.json` explains.
 
+## Mods
+
+`claude-ollama/mods/<name>/` holds one Claude Code mod each, as part of the example
+Claude Code setup. `claude-ollama/mods/README.md` lists them.
+
+- Codex cannot run a mod, so a mod gets no `.codex-plugin` folder and no entry in
+  `.agents/plugins/marketplace.json`. It does go in `.claude-plugin/marketplace.json`.
+- When a mod changes, raise its version there and in its `plugin.json`, as for a skill.
+- Claude Code writes `.claude-plugin/types/` into each mod folder. Git ignores it. Never
+  add it: the files belong to Claude Code, and one lists the tools of your session.
+- Saved choices are stored under the mod's name, so a new name loses them.
+- `art.ts` in `maomao/hooks/` is generated. Change `maomao/art/`, then run `build.py`.
+
 ## Tests
 
 Run the tests for the part you changed before you report it done:
@@ -102,6 +115,10 @@ python3 -m unittest discover -s plugins/agent-homes/skills/sync-codex-sessions/s
 python3 -m unittest discover -s plugins/kit/skills/babysit/scripts -p 'test_*.py'
 /usr/bin/python3 -m unittest discover -s my-tools/mosh-tailcat/tests
 /usr/bin/python3 -m unittest discover -s my-tools/ssh-route/tests
+claude plugin test claude-ollama/mods/quick-messages
+claude plugin test claude-ollama/mods/status-card
+claude plugin test claude-ollama/mods/maomao
+claude-ollama/mods/maomao/art/build.py --check
 ```
 
 A passing test is not proof. Run the changed tool or skill for real once, and

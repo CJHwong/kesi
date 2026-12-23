@@ -1,0 +1,6 @@
+{
+  "name": "quick-messages",
+  "version": "0.2.0",
+  "description": "Saved short messages above the prompt, sent with one key",
+  "types": "./types/index.d.ts"
+}

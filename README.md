@@ -11,7 +11,7 @@ Machine and work settings live elsewhere.
 | `snippets/` | optional zsh setup, one tool per folder |
 | `my-tools/` | tools I wrote, and the setup my other tools need |
 | `plugins/` | Claude Code and Codex skills |
-| `claude-ollama/` | a shareable Claude Code profile for local Ollama models |
+| `claude-ollama/` | my example Claude Code setup, run on Ollama models, with three mods |
 
 How the tools wrap and connect, from my Mac to a remote machine.
 

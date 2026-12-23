@@ -3,3 +3,6 @@ kit@kesi
 distill@kesi
 frontend-design@anthropic-plugin-directory
 skill-creator@anthropic-plugin-directory
+quick-messages@kesi
+status-card@kesi
+maomao@kesi

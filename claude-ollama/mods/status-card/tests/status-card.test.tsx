@@ -1,0 +1,155 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import { activityOf, parseCard, promptFor, rowsSince } from '../hooks/card'
+
+const CARD = {
+  goal: 'Ship the mod',
+  done: ['Wrote tests'],
+  open: ['Install it'],
+  needsYou: ['Approve the release?'],
+}
+const PANE = {
+  plugin: 'status-card',
+  component: 'Pane',
+  requestId: 'status-card',
+  surface: 'terminal',
+  props: {
+    title: 'Status',
+    isFocused: false,
+    bodyColumns: 40,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 20 },
+    view: {},
+  },
+} as const
+const TYPED = {
+  command: 'card',
+  args: '',
+  origin: { kind: 'composer' },
+  presentation: { isFullscreen: true, columns: 120 },
+} as const
+const TURN = {
+  answer: 'done',
+  durationMs: 1,
+  isAborted: false,
+  turnId: 'turn-1',
+  reason: 'answer',
+} as const
+const USAGE = {
+  input_tokens: 1,
+  output_tokens: 1,
+  cache_creation_input_tokens: 0,
+  cache_read_input_tokens: 0,
+}
+
+function standInForEngine(on: On) {
+  const seen = { prompts: [] as unknown[], replies: [JSON.stringify(CARD)] }
+  const rows = [{ role: 'user', text: 'ship it', uuid: 'row-1', toolUses: [] }]
+  const clock = mock.clock(on)
+  on('command.register', () => ({ value: { command: 'card' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.messages', () => ({ value: [...rows] as never }))
+  on('model.complete', (_, e) => {
+    seen.prompts.push(e.prompt)
+
+    return { value: { isAnswered: true, text: seen.replies.at(-1) ?? '', usage: USAGE } as never }
+  })
+
+  return { seen, rows, clock }
+}
+
+test('only new rows are read; after a compaction the newest stand in', () => {
+  const rows = ['a', 'b', 'c'].map(uuid => ({ role: 'user', text: uuid, uuid }))
+
+  expect(rowsSince(rows, null)).toHaveLength(3)
+  expect(rowsSince(rows, 'b').map(row => row.text)).toEqual(['c'])
+  expect(rowsSince(rows, 'c')).toHaveLength(0)
+  expect(rowsSince(rows, 'gone')).toHaveLength(3)
+})
+
+test('a long message keeps its start and its closing question', () => {
+  const prompt = promptFor(null, [
+    { role: 'assistant', text: `START${'x'.repeat(9000)}Shall I ship?` },
+  ])
+
+  expect(prompt).toContain('START')
+  expect(prompt).toContain('Shall I ship?')
+  expect(prompt.length).toBeLessThan(2200)
+})
+
+test('a reply that is not a card is refused', () => {
+  expect(parseCard(`Here: ${JSON.stringify(CARD)}`)).toEqual(CARD)
+  expect(parseCard('no card')).toBe(null)
+  expect(parseCard('{broken}')).toBe(null)
+  expect(parseCard('{"goal":"x","done":"y","open":[],"needsYou":[]}')).toBe(null)
+})
+
+test('only opening the card and refresh run Haiku', async ($, on) => {
+  const { seen, rows, clock } = standInForEngine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.complete(TURN)
+  await clock.settle()
+  expect(seen.prompts).toHaveLength(0)
+
+  await $.command.run(TYPED)
+  await clock.settle()
+  expect(seen.prompts).toHaveLength(1)
+
+  rows.push({ role: 'user', text: 'and tag it', uuid: 'row-2', toolUses: [] })
+  await $.turn.complete(TURN)
+  await clock.advance(600_000)
+  expect(seen.prompts).toHaveLength(1)
+
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /Approve the release/ })).toBeDefined()
+  await ui.press({ key: 'refresh' })
+  await clock.settle()
+  await ui.unmount()
+  expect(seen.prompts).toHaveLength(2)
+  expect(String(seen.prompts[1])).toContain('and tag it')
+  expect(String(seen.prompts[1])).not.toContain('ship it')
+  await $.command.run(TYPED)
+})
+
+test('a failed update says so and keeps the old card', async ($, on) => {
+  const { seen, rows, clock } = standInForEngine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run(TYPED)
+  await clock.settle()
+  seen.replies.push('sorry')
+  rows.push({ role: 'user', text: 'next', uuid: 'row-2', toolUses: [] })
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'refresh' })
+  await clock.settle()
+
+  expect(await ui.find({ type: 'Text', text: /Last update failed/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Ship the mod/ })).toBeDefined()
+  await ui.unmount()
+  await $.command.run(TYPED)
+})
+
+test('the live line names the running tool call and leaves with the turn', async ($, on) => {
+  const { clock } = standInForEngine(on)
+  on('tool.call', () => ({ result: {}, text: '' }) as never)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run(TYPED)
+  await clock.settle()
+  const now = async () => {
+    const ui = await $.ui.mount(PANE)
+    const line = await ui.find({ type: 'Text', text: /^Now: / })
+    await ui.unmount()
+
+    return line?.text
+  }
+
+  await $.tool.call({ tool: 'Bash', command: 'ls', description: 'List files' })
+  expect(await now()).toContain('List files')
+  await $.turn.complete(TURN)
+  expect(await now()).toBeUndefined()
+  expect(activityOf({ tool: 'Read', file_path: '/a/b/card.ts' })).toBe('Read card.ts')
+  await $.command.run(TYPED)
+})

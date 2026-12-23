@@ -126,7 +126,7 @@
       "name": "status-card",
       "description": "Mod: a side panel with the goal, what is done, what is open and what waits for you.",
       "source": "./claude-ollama/mods/status-card",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "category": "productivity",
       "tags": [
         "mod",

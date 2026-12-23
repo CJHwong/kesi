@@ -5,7 +5,7 @@ Small additions to the Claude Code interface. Claude Code only: Codex has no mod
 | Mod | Command | What it does |
 |---|---|---|
 | `quick-messages` | `/quick` | Saved short messages above the prompt, sent with one key. |
-| `status-card` | `/card` | A side panel: the goal, what is done, what is open and what waits for you. |
+| `status-card` | `/card` | A side panel: the goal, what is done, open or waiting for you, and what was sent, deleted or left behind. |
 | `maomao` | `/maomao` | A cat beside the prompt. It reacts to tests, does tricks and reviews your work, unasked. |
 
 ## Install
@@ -37,6 +37,16 @@ separated by colons:
 The card changes only when you ask. Open it with `/card`, then click `refresh`, or
 click the card and press `r`. Each refresh sends the new messages of the session to
 Claude Haiku, and uses tokens. Nothing goes anywhere else.
+
+The lower half needs no refresh and no tokens. The mod reads it from the commands:
+
+- **Sent and deleted**: pushes, merges, messages, deploys and deletions, the newest five.
+  Press `a` for all. It leaves out scratch files.
+- **Left behind**: worktrees, branches, scratch folders and new folders outside the
+  project. An entry goes away when the thing does.
+
+It is a log, not a guard. It misses what a script does inside, and it cannot know if
+something can be undone.
 
 ## maomao
 

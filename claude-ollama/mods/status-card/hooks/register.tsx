@@ -1,8 +1,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Activity, CardState } from '../types'
+import type { Activity, CardState, Deed, Ledger, Made } from '../types'
 import { activityOf, CARD_SCHEMA, parseCard, promptFor, rowsSince, RULES } from './card'
+import { actsIn, madeIn, merge } from './ledger'
+import type { Place } from './ledger'
 
 const PANE = 'status-card'
 const TITLE = 'Status'
@@ -23,6 +25,65 @@ const activityAtom = atom(
   null,
   { shape: 'activity-1' },
 )
+
+const NOTHING: Ledger = { deeds: [], made: [], isLong: false }
+const ledgerAtom = atom({ plugin: 'status-card', key: 'ledger' } as const, NOTHING, {
+  shape: 'ledger-1',
+})
+// Enough for a long day, and a bound for the memory.
+const MAX_DEEDS = 200
+const SHORT_LIST = 5
+
+async function placeOf($: EngineInterface): Promise<Place> {
+  return { cwd: await $.session.cwd(), home: (await $.env.get('HOME')) ?? '' }
+}
+
+type Call = { tool: string; input: Record<string, unknown>; byAgent: boolean; isFailed: boolean }
+
+// From the command itself, so it is free, and no model can word it differently.
+async function record($: EngineInterface, call: Call): Promise<void> {
+  const place = await placeOf($)
+  const { made } = await read($, ledgerAtom)
+  const { tool, input, byAgent, isFailed } = call
+  const acts = actsIn(tool, input, place, made)
+  const fresh = madeIn(tool, input, place)
+
+  if (acts.length === 0 && fresh.length === 0) {
+    return
+  }
+
+  const at = await $.clock.now()
+  const deeds = acts.map((act): Deed => ({ ...act, at, byAgent, isFailed }))
+  await update($, ledgerAtom, ledger => ({
+    ...ledger,
+    deeds: [...ledger.deeds, ...deeds].slice(-MAX_DEEDS),
+    made: merge(ledger.made, fresh),
+  }))
+}
+
+async function isThere($: EngineInterface, { kind, name, repo }: Made): Promise<boolean> {
+  if (kind !== 'branch') {
+    return $.fs.exists(name)
+  }
+
+  const argv = ['git', '-C', repo ?? '.', 'show-ref', '--verify', '--quiet', `refs/heads/${name}`]
+
+  return (await $.process.run(argv, { timeoutMs: 5000 })).exitCode === 0
+}
+
+// What is gone leaves the list. What cannot be checked stays on it.
+async function checkMade($: EngineInterface): Promise<void> {
+  const { made } = await read($, ledgerAtom)
+  const checks = await Promise.all(made.map(one => isThere($, one).catch(() => true)))
+  const gone = new Set(made.filter((_, index) => checks[index] === false).map(({ name }) => name))
+
+  if (gone.size > 0) {
+    await update($, ledgerAtom, ledger => ({
+      ...ledger,
+      made: ledger.made.filter(({ name }) => !gone.has(name)),
+    }))
+  }
+}
 
 async function writeCard($: EngineInterface): Promise<void> {
   const { card, coveredUntil } = await read($, stateAtom)
@@ -95,6 +156,16 @@ function timeOf(milliseconds: number): string {
   return new Date(milliseconds).toTimeString().slice(0, 5)
 }
 
+function markOf({ mark, byAgent, isFailed }: Deed): string {
+  return [mark, byAgent && '(agent)', isFailed && '(error)'].filter(Boolean).join(' ')
+}
+
+function nameOf({ kind, name, repo }: Made, home: string): string {
+  const short = home !== '' && name.startsWith(`${home}/`) ? `~${name.slice(home.length)}` : name
+
+  return repo === undefined ? `${kind} ${short}` : `${kind} ${name} in ${repo.split('/').at(-1)}`
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -118,8 +189,12 @@ export const register: Register = on => {
       await update($, activityAtom, () => activity)
     }
 
-    return next(e)
-    // The card must never cost a tool call.
+    const ran = await next(e)
+    const isFailed = ran.isError === true
+    await record($, { tool: e.tool, input: { ...e }, byAgent: e.agentId !== undefined, isFailed })
+
+    return ran
+    // The card must never cost a tool call. After one ran, next returns its result.
   }).catch(($, e, next) => next(e))
 
   on('command.run', { command: 'card' }, async $ => {
@@ -132,6 +207,7 @@ export const register: Register = on => {
 
     await $.ui.open({ id: PANE, title: TITLE })
     isPaneOpen = true
+    await checkMade($)
     void refresh($)
 
     return { text: 'Status card opened.', isTextDisplayOnly: true }
@@ -147,6 +223,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       await update($, activityAtom, () => null)
+      await checkMade($)
     }
 
     return next(e)
@@ -159,6 +236,9 @@ export const register: Register = on => {
       stateAtom,
     )
     const activity = await read($, activityAtom)
+    const { deeds, made, isLong } = await read($, ledgerAtom)
+    const shownDeeds = deeds.slice(isLong ? 0 : -SHORT_LIST).reverse()
+    const { home } = await placeOf($)
     // The pane is drawn, so it is open: a reload forgets the flag, not the pane.
     isPaneOpen = true
     const age = updatedAt === null ? 'not written yet' : `at ${timeOf(updatedAt)}`
@@ -207,6 +287,28 @@ export const register: Register = on => {
             <Text color="error">Last update failed: {problem}</Text>
           </Box>
         )}
+        {shownDeeds.length > 0 && (
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>Sent and deleted</Text>
+            {shownDeeds.map(deed => (
+              <Text>
+                <Text dimColor>{timeOf(deed.at)} </Text>
+                <Text color={deed.isFailed ? 'error' : undefined}>{markOf(deed)}</Text> {deed.what}
+              </Text>
+            ))}
+            {deeds.length > SHORT_LIST && (
+              <Button
+                key="all-deeds"
+                hotkey="a"
+                plain
+                dimColor
+                label={isLong ? 'newest only' : `all ${deeds.length}`}
+                onPress={() => update($, ledgerAtom, ledger => ({ ...ledger, isLong: !ledger.isLong }))}
+              />
+            )}
+          </Box>
+        )}
+        {section('Left behind', '-', made.map(one => nameOf(one, home)))}
         <Box flexDirection="row" gap={1} marginTop={1}>
           <Text dimColor>
             {isUpdating ? 'Haiku is writing…' : `Haiku ${age}, ${(tokens / 1000).toFixed(1)}k tokens`}

@@ -48,6 +48,8 @@ function standInForEngine(on: On) {
   const rows = [{ role: 'user', text: 'ship it', uuid: 'row-1', toolUses: [] }]
   const clock = mock.clock(on)
   on('command.register', () => ({ value: { command: 'card' } }))
+  on('session.cwd', () => ({ value: '/u/me/app' }) as never)
+  on('env.get', () => ({ value: '/u/me' }) as never)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', () => ({ value: undefined }))
@@ -151,5 +153,48 @@ test('the live line names the running tool call and leaves with the turn', async
   await $.turn.complete(TURN)
   expect(await now()).toBeUndefined()
   expect(activityOf({ tool: 'Read', file_path: '/a/b/card.ts' })).toBe('Read card.ts')
+  await $.command.run(TYPED)
+})
+
+test('sent, deleted and left behind come from the commands, without Haiku', async ($, on) => {
+  const { seen, clock } = standInForEngine(on)
+  const there = new Set(['/tmp/work', '/u/me/spare'])
+  on('tool.call', (_, e) =>
+    ({ result: {}, text: '', isError: String((e as { command?: string }).command).includes('merge') }) as never,
+  )
+  on('fs.exists', (_, e) => ({ value: there.has((e as { path: string }).path) }) as never)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const run = (command: string) => $.tool.call({ tool: 'Bash', command })
+  await run('mkdir -p /tmp/work ~/spare && git push')
+  await run('gh pr merge 5')
+  await $.command.run(TYPED)
+  await clock.settle()
+  const haikuCalls = seen.prompts.length
+  const pane = async () => {
+    const ui = await $.ui.mount(PANE)
+    const texts = (await ui.findAll({ type: 'Text' })).map(part => part.text).join('|')
+
+    return { ui, texts }
+  }
+
+  const first = await pane()
+  expect(first.texts).toContain('PUSHED')
+  expect(first.texts).toContain('MERGED (error)')
+  expect(first.texts).toContain('folder ~/spare')
+  await first.ui.unmount()
+
+  there.delete('/tmp/work')
+  for (const branch of ['a', 'b', 'c', 'd', 'e']) await run(`git push origin ${branch}`)
+  await $.turn.complete(TURN)
+  const second = await pane()
+  expect(second.texts).not.toContain('/tmp/work')
+  expect(second.texts).toContain('folder ~/spare')
+  expect(second.texts).not.toContain('MERGED')
+  await second.ui.press({ key: 'all-deeds' })
+  await second.ui.unmount()
+  const third = await pane()
+  expect(third.texts).toContain('MERGED (error)')
+  await third.ui.unmount()
+  expect(seen.prompts).toHaveLength(haikuCalls)
   await $.command.run(TYPED)
 })

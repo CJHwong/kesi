@@ -41,6 +41,11 @@ fi
 case "$remote_command" in
   "cat ~/.codex/auth.json") cat "$fixtures/codex.json" ;;
   "cat ~/.claude/.credentials.json") cat "$fixtures/claude.json" ;;
+  *"agent-auth-pull.XXXXXX"*)
+    # Run the remote command as the host would, but with a stand-in script.
+    grep -q "^move_entry()" || { echo "the script did not arrive" >&2; exit 1; }
+    echo move >> "$fixtures/order.log"
+    cat "$fixtures/move-stub" | sh -c "$remote_command" ;;
   *) echo "unexpected command: $remote_command" >&2; exit 1 ;;
 esac
 """
@@ -308,6 +313,73 @@ class ClaudePullTest(PullTestCase):
         self.assertIn(".claude-work", out)
         self.assertIn("claude-profile-refresh failed", err)
         self.assertNotIn("refresh-stub", out + err)
+
+
+class KeychainMoveTest(PullTestCase):
+    def setUp(self):
+        super().setUp()
+        self.fresh = claude_credential((time.time() + 4 * 3600) * 1000)
+
+    def stub_move(self, code, message, writes=None):
+        lines = [f'printf "%s\\n" "$@" > "{self.fixtures}/move-args"']
+        if writes is not None:
+            (self.fixtures / "moved.json").write_text(writes)
+            lines.append(f'cp "{self.fixtures}/moved.json" "{self.fixtures}/claude.json"')
+        lines += [f'echo "{message}" >&2', f"exit {code}"]
+        (self.fixtures / "move-stub").write_text("\n".join(lines) + "\n")
+
+    def test_off_by_default(self):
+        self.make_profile("claude", "work")
+        self.offer("claude", self.fresh)
+        self.assertEqual(self.run_main("work-mac", "work")[0], 0)
+        self.assertFalse((self.fixtures / "order.log").exists())
+
+    def test_move_runs_before_the_fetch(self):
+        _, target = self.make_profile("claude", "work")
+        self.stub_move(0, "claude-keychain-to-file: moved.", writes=self.fresh)
+
+        code, _, err = self.run_main("work-mac", "work", "--move-from-keychain")
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(target.read_text(), self.fresh)
+        self.assertEqual(err, "work-mac: claude-keychain-to-file: moved.\n")
+
+    def test_socket_reaches_the_host_unchanged(self):
+        self.make_profile("claude", "work")
+        self.offer("claude", self.fresh)
+        self.stub_move(0, "")
+        socket = "~/odd 'name'; touch $HOME/owned"
+
+        code, _, err = self.run_main(
+            "work-mac", "work", "--move-from-keychain", "--tmux-socket", socket)
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            (self.fixtures / "move-args").read_text(), f"--tmux-socket\n{socket}\n")
+        self.assertFalse((self.home / "owned").exists())
+
+    def test_failed_move_still_fetches_but_exits_1(self):
+        _, target = self.make_profile("claude", "work")
+        self.offer("claude", self.fresh)
+        self.stub_move(1, "claude-keychain-to-file: no tmux server runs.")
+
+        code, _, err = self.run_main("work-mac", "work", "--move-from-keychain")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(target.read_text(), self.fresh)
+        self.assertIn("no tmux server runs", err)
+
+    def test_needs_a_claude_profile(self):
+        self.make_profile("codex", "work")
+        code, _, err = self.run_main("work-mac", "work", "--move-from-keychain")
+        self.assertEqual(code, 1)
+        self.assertIn("needs ~/.claude-work", err)
+        self.assertFalse((self.fixtures / "ssh-args.log").exists())
+
+    def test_socket_alone_is_a_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            PULL.parse_arguments(["work-mac", "--tmux-socket", "x"])
+        self.assertEqual(raised.exception.code, 2)
 
 
 class MixedProfileTest(PullTestCase):

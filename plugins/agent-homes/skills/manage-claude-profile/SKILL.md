@@ -460,7 +460,7 @@ Fetches a profile's credential from the machine that owns it. It covers Codex
 and Claude profiles.
 
 ```
-agent-auth-pull <host> [profile]
+agent-auth-pull <host> [profile] [--move-from-keychain [--tmux-socket PATH]]
 ```
 
 `profile` defaults to `host`. The script handles each folder that exists:
@@ -506,13 +506,45 @@ PROFILE              STATUS    EXPIRES      LEFT     CREDENTIAL
 
 `EXPIRES` is local time. The script never prints a token.
 
+**When a Mac host keeps the login in its Keychain.** The fetch reads
+`~/.claude/.credentials.json`. On macOS, Claude Code stores the login in the
+Keychain and uses the file only when the Keychain rejects the write, for example
+in an SSH session. No documented setting forces the file. So a `/login` on the
+host's desktop can remove the file, and the fetch then fails.
+
+`--move-from-keychain` repairs that before the fetch. It sends
+`claude-keychain-to-file` to the host, which does this:
+
+1. Look for the default Keychain entry. If there is none, do nothing.
+2. Read the entry inside a tmux server, because SSH cannot open the Keychain.
+3. Write it to the file with mode 600.
+4. Read the entry again. If it still matches the file, delete the entry.
+
+**It deletes a Keychain entry on another machine.** Get the owner's agreement
+first, and tell them that their login is then in a plain file. The option is off
+by default. It moves instead of copying, because with two copies a renewal of
+one makes the other invalid.
+
+- The entry stays if it is expired, invalid, split over several files, or older
+  than the file. It also stays if a renewal runs or the entry changes. One line
+  says why. The fetch still runs, and the exit code is 1.
+- The host needs `jq` and a tmux server that started in the desktop login
+  session. A server started over SSH cannot open the Keychain.
+- `--tmux-socket` names a socket on the host. Quote a leading `~`, such as
+  `--tmux-socket '~/sockets/main'`.
+- A later `/login` on the host can put the login back in the Keychain. Run the
+  option again.
+- A renewal in the instant between the last check and the delete would be lost.
+  The owner then needs a new `/login`.
+
 **Known risk.** A session that runs for the same profile can renew its token
 later. That renewal can overwrite the fresh file, and it rotates the refresh
 token on the owner machine. End the session before you pull. For Claude, end it
 before the access token expires, about 15 minutes ahead.
 
 **Install.** Copy the script to a fixed place, such as `~/.local/bin`. Copy
-`claude-profile-refresh` and `claude-profile-check` there too. If the script
+`claude-profile-refresh`, `claude-profile-check` and `claude-keychain-to-file`
+there too. If the script
 cannot find `codex-profile-check` next to itself, it searches `PATH`, so copy
 that script as well. Never point a shell function at the plugin cache path.
 That path holds the plugin version and breaks on the next update.

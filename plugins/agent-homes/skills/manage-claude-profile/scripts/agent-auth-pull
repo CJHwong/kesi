@@ -2,7 +2,7 @@
 """Fetch a profile's credential from the machine that owns it.
 
 Usage:
-  agent-auth-pull <host> [profile]
+  agent-auth-pull <host> [profile] [--move-from-keychain [--tmux-socket PATH]]
 
 PROFILE defaults to HOST. The script looks for these profile folders:
 
@@ -14,11 +14,17 @@ the old file. A failed or invalid fetch keeps the old file. For a Claude
 profile the script then runs `claude-profile-refresh --install-keychain
 --force-install`, so Claude Code reads the new credential.
 
+On a Mac host, Claude Code can keep its login in the Keychain, which SSH cannot
+open. `--move-from-keychain` first moves that login to the file. It DELETES the
+Keychain entry on the host once the file holds the same text. The work runs in
+a tmux server on the host, so one must run in the desktop login session.
+`--tmux-socket` names its socket, as a path on the host. Quote a leading `~`.
+
 At the end it prints one table with the state of every updated profile.
 
 Exit codes:
   0   every fetch worked
-  1   a fetch failed, an install failed, or no profile folder exists
+  1   a fetch, a Keychain move, or an install failed, or no profile folder exists
   2   wrong arguments
 
 Test hooks (environment variables):
@@ -51,6 +57,14 @@ PROFILE_WIDTH = 20  # same as COLUMN_WIDTHS in the check scripts
 STATUS_WIDTH = 9
 EXPIRES_WIDTH = 12
 LEFT_WIDTH = 8
+
+MOVE_SCRIPT = "claude-keychain-to-file"
+# The script starts a copy of itself in tmux, so it must be a file on the host.
+RUN_FROM_STDIN = (
+    'folder=$(mktemp -d "${TMPDIR:-/tmp}/agent-auth-pull.XXXXXX") || exit 1; '
+    'cat >"$folder/move"; sh "$folder/move" "$@"; code=$?; '
+    'rm -f "$folder/move"; rmdir "$folder"; exit $code'
+)
 
 CODEX = "codex"
 CLAUDE = "claude"
@@ -163,6 +177,38 @@ def fetch_remote(settings, host, remote_path):
     if result.returncode != 0:
         return None, last_line(result.stderr)
     return result.stdout, last_line(result.stderr)
+
+
+def move_from_keychain(settings, host, tmux_socket):
+    """Move the host's Claude login from its Keychain to the file. True unless it stays."""
+    script = find_sibling(settings, MOVE_SCRIPT)
+    if not script:
+        print(f"agent-auth-pull: cannot find {MOVE_SCRIPT}.", file=sys.stderr)
+        return False
+    arguments = ["--tmux-socket", tmux_socket] if tmux_socket else []
+    remote_command = shlex.join(["sh", "-c", RUN_FROM_STDIN, "sh", *arguments])
+    command = settings.ssh_command + [
+        "-o", "ConnectTimeout=10",
+        "-o", "RequestTTY=no",
+        host,
+        remote_command,
+    ]
+    try:
+        with open(script, encoding="utf-8") as stream:
+            result = subprocess.run(
+                command,
+                stdin=stream,
+                capture_output=True,
+                text=True,
+                timeout=SSH_TIMEOUT_SECONDS,
+            )
+    except (subprocess.TimeoutExpired, OSError) as error:
+        print(f"agent-auth-pull: cannot run {MOVE_SCRIPT} on {host}: {error}", file=sys.stderr)
+        return False
+    message = last_line(result.stderr)
+    if result.returncode != 0 or message.startswith(MOVE_SCRIPT):
+        print(f"{host}: {message or 'the Keychain move failed.'}", file=sys.stderr)
+    return result.returncode == 0
 
 
 def holds_required_keys(text, required_keys):
@@ -346,12 +392,16 @@ def find_profile_dirs(settings, profile):
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(
         prog="agent-auth-pull",
-        usage="agent-auth-pull <host> [profile]",
+        usage="agent-auth-pull <host> [profile] [--move-from-keychain [--tmux-socket PATH]]",
         description="Fetch a profile's credential from the machine that owns it.",
     )
     parser.add_argument("host")
     parser.add_argument("profile", nargs="?")
+    parser.add_argument("--move-from-keychain", action="store_true")
+    parser.add_argument("--tmux-socket")
     args = parser.parse_args(argv)
+    if args.tmux_socket and not args.move_from_keychain:
+        parser.error("--tmux-socket needs --move-from-keychain")
     # A host that starts with "-" would reach ssh as an option, and a profile
     # with "/" would point outside the home folder.
     if not SAFE_HOST.fullmatch(args.host):
@@ -377,6 +427,14 @@ def main(argv=None, settings=None, now=None):
 
     rows = []
     failed = False
+    if args.move_from_keychain:
+        if not any(kind.name == CLAUDE for kind, _ in profile_dirs):
+            print(
+                f"agent-auth-pull: --move-from-keychain needs ~/.claude-{profile}.",
+                file=sys.stderr,
+            )
+            return 1
+        failed = not move_from_keychain(settings, args.host, args.tmux_socket)
     for kind, profile_dir in profile_dirs:
         if not update_profile(settings, kind, args.host, profile_dir, rows):
             failed = True

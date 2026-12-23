@@ -147,6 +147,18 @@ class LaunchFunctionTest(unittest.TestCase):
             self.read_log("cli.log"), ["env=%s args=--resume --yes" % self.profile]
         )
 
+    def test_stop_early_adds_the_deadline_to_the_launch(self):
+        script = 'source "$1"; build_launch_function "$2" /check /profile true'
+        result = subprocess.run(
+            ["bash", "-c", script, "bash", self.case["sync"], self.case["function_name"]],
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+        self.assertIn("  local expiry=$(/check --expiry /profile)\n", result.stdout)
+        launch = '%s=/profile _run_until_deadline "$expiry" %s "$@"\n}'
+        self.assertTrue(
+            result.stdout.endswith(launch % (self.case["env_var"], self.case["cli"]))
+        )
+
     def test_failing_check_stops_the_launch(self):
         result = self.run_function(check_exit=11)
         self.assertNotEqual(result.returncode, 0)

@@ -341,7 +341,7 @@ Read-only inventory across profiles. It reports the access expiry, the
 refresh-token hard expiry, the credential source, and duplicate credentials.
 
 ```
-claude-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--ask] [--quiet] [--json]
+claude-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--ask] [--quiet] [--json] [--expiry]
 ```
 
 Each profile prints one row. The columns match `codex-profile-check`, so mixed
@@ -361,6 +361,7 @@ output lines up:
 - The source shows `keychain` when this profile's Keychain entry holds the same refresh token as `token.json`. The check only reads the Keychain and never prints a token.
 - The credential id is a hash of the refresh token. Two profiles with the same id share one credential, and a refresh in one can log out the other.
 - No token and no email are printed.
+- `--expiry` prints only the earliest access expiry, in epoch seconds. It prints nothing when no expiry is known.
 
 `--ask` asks before every launch that has a usable credential. A Claude access
 token lives at most about 8 hours. A check at launch cannot stop a renewal that
@@ -405,10 +406,49 @@ No deadline line and no prompt follow. Use it only when you already know the
 session ends before the expiry. A Keychain credential renews on use. A carried
 `token.json` or env token does not, so it will stop at its expiry.
 
+**Automatic stop.** The script asks whether the credential is borrowed. The default
+is yes in auth mode and no in config mode. With yes, the last line becomes:
+
+```sh
+  local expiry=$(<this-skill-directory>/scripts/claude-profile-check --expiry ~/profiles/work)
+  CLAUDE_CONFIG_DIR=~/profiles/work _run_until_deadline "$expiry" claude "$@"
+```
+
+See the section on `run-until-deadline`.
+
 Both modes also offer to add the alias or function to `~/.zshrc.local`, the
 machine-local file that `~/.zshrc` sources. A linked `~/.zshrc` belongs to
 a dotfiles repo, so it stays untouched. The script writes one managed block, backs up the file first, and refuses when the same
 name is defined outside the block.
+
+### scripts/run-until-deadline
+
+Stops a session before a borrowed credential can renew. Claude and Codex
+profiles both use it. It has two parts:
+
+- `run-until-deadline <epoch-seconds> <command> [args]` becomes the command and
+  sends it SIGTERM at the deadline. The setup scripts copy it to
+  `${XDG_BIN_HOME:-~/.local/bin}`.
+- `_run_until_deadline`, from `scripts/session-deadline.zsh`, sets the deadline to
+  the expiry minus 15 minutes. The setup scripts add it to `~/.zshrc.local` as
+  one managed block that every launch function shares.
+
+What the user sees:
+
+- Inside the last 15 minutes, a launch is refused, also with `--yes`.
+- At the deadline, the session ends and a line says why. After Ctrl-Z and `fg`,
+  the session still ends, but that line does not appear.
+- A task that runs at the deadline is cut off. No warning comes first.
+- The deadline is fixed at launch. A fresh credential does not extend it.
+- If the machine sleeps past the deadline, the stop comes up to 5 seconds after
+  it wakes. A renewal can happen in that gap.
+- With no known expiry, the session starts with a warning and has no stop.
+
+Use it only for a borrowed credential. A profile with its own login renews safely.
+
+If `claude` or `codex` is itself a shell function, it must pass the launcher on:
+`command ${deadline_launcher[@]} claude "$@"`. Leave the array unquoted. When it is
+unset, the quoted form becomes an empty command name and plain `claude` fails.
 
 ### scripts/agent-auth-pull
 
@@ -593,7 +633,7 @@ separate login per profile. Everything else is a race with a loser.
 ### A launch check covers the launch, not the session
 
 A launch function can refuse an expired credential and ask before an expiring
-one. It cannot stop a renewal later. Claude Code renews inside the running
+one. The check cannot stop a renewal later. Claude Code renews inside the running
 session, at the first request after the access token expires. No check runs at
 that moment.
 
@@ -618,7 +658,8 @@ Two setups are safe:
 - Let Claude Code own the credential, and end every session before the expiry.
   `claude-profile-check --ask` prints the expiry and a deadline 15 minutes
   before it on every launch. Sessions started some other way, such as a resume
-  from another tool, show no deadline.
+  from another tool, show no deadline. `run-until-deadline` ends the session for
+  you, for launches through a function that uses it.
 
 ## Things that will bite you
 

@@ -15,6 +15,8 @@ Options:
                      non-interactive shell.
   --quiet            Print warnings and failures only.
   --json             Print a machine-readable report.
+  --expiry           Print the earliest access expiry in epoch seconds, or
+                     nothing when no expiry is known. Prints no report.
 
 With no PROFILE arguments, ~/.claude and every ~/.claude-* directory are
 checked. A profile with no credential is skipped unless it was named.
@@ -310,6 +312,7 @@ def main():
     parser.add_argument("--ask", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--expiry", action="store_true")
     args = parser.parse_args()
 
     MARGIN_SECONDS = args.margin_hours * 3600
@@ -330,6 +333,12 @@ def main():
         if not named and report["status"] == "missing":
             continue
         reports.append(report)
+
+    if args.expiry:
+        expiries = [report["access_exp"] / 1000 for report in reports if report["access_exp"]]
+        if expiries:
+            print(int(min(expiries)))
+        return 0
 
     # Duplicates are computed over every known profile, so an auth-mode copy is
     # compared against the defaults even when only the copy was named.

@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Run a tool and send it SIGTERM at a deadline.
+
+Usage: run-until-deadline EPOCH_SECONDS COMMAND [ARG ...]
+
+This process becomes COMMAND, so the shell's job control sees the tool itself.
+The watcher has its own process group, so Ctrl-Z in the tool does not stop it.
+It compares the wall clock, because a long sleep pauses while the Mac sleeps.
+"""
+
+import os
+import signal
+import sys
+import termios
+import time
+
+POLL_SECONDS = 5
+# Codex dies on SIGTERM without a cleanup. These are the resets its own exit
+# sends: mouse, alternate screen, keyboard, paste and focus modes, then cursor.
+TERMINAL_RESET = (
+    b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1007l"
+    b"\x1b[?1049l\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[?25h"
+)
+
+
+def is_running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def read_terminal_settings():
+    try:
+        return termios.tcgetattr(sys.stdin.fileno())
+    except termios.error:
+        return None  # Standard input is a pipe or a file.
+
+
+def reset_terminal(tool_pid, settings):
+    """Reset only while the tool owns the terminal, never over a shell prompt."""
+    try:
+        terminal = os.open("/dev/tty", os.O_WRONLY)
+    except OSError:
+        return  # No terminal, for example under cron: nothing to reset.
+    try:
+        if os.tcgetpgrp(terminal) == os.getpgid(tool_pid):
+            os.write(terminal, TERMINAL_RESET)
+            if settings:
+                termios.tcsetattr(terminal, termios.TCSANOW, settings)
+    except (OSError, termios.error):
+        return  # The terminal or the tool is already gone.
+    finally:
+        os.close(terminal)
+
+
+def stop_at(deadline, tool_pid, settings):
+    while time.time() < deadline:
+        time.sleep(min(POLL_SECONDS, max(deadline - time.time(), 0.1)))
+        if not is_running(tool_pid):
+            return
+    # Before the signal: afterwards the shell has already drawn its prompt.
+    reset_terminal(tool_pid, settings)
+    try:
+        os.kill(tool_pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+
+
+def detach_watcher(deadline, tool_pid):
+    """Fork twice, so the tool does not inherit an unknown child process."""
+    settings = read_terminal_settings()
+    middle_pid = os.fork()
+    if middle_pid:
+        os.waitpid(middle_pid, 0)
+        return
+    if os.fork():
+        os._exit(0)
+    os.setpgid(0, 0)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    null_device = os.open(os.devnull, os.O_RDWR)
+    for stream in (0, 1, 2):
+        os.dup2(null_device, stream)
+    stop_at(deadline, tool_pid, settings)
+    os._exit(0)
+
+
+def main():
+    if len(sys.argv) < 3 or not sys.argv[1].isdigit():
+        sys.exit("usage: run-until-deadline EPOCH_SECONDS COMMAND [ARG ...]")
+    command = sys.argv[2:]
+    detach_watcher(int(sys.argv[1]), os.getpid())
+    try:
+        os.execvp(command[0], command)
+    except OSError as error:
+        print(f"run-until-deadline: {command[0]}: {error.strerror}", file=sys.stderr)
+        sys.exit(127)
+
+
+if __name__ == "__main__":
+    main()

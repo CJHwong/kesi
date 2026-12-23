@@ -134,7 +134,7 @@ It checks the fetch before it replaces the file. See the section on
 credentials across every `~/.codex*` home.
 
 ```
-codex-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--ask] [--quiet] [--json]
+codex-profile-check [PROFILE ...] [--margin-hours N] [--gate] [--ask] [--quiet] [--json] [--expiry]
 ```
 
 Each home prints one row. The columns match `claude-profile-check`, so mixed
@@ -151,6 +151,7 @@ output lines up:
 - `--gate` lets an expiring credential pass, so a launch wrapper warns but still starts.
 - The credential id is a hash of the refresh token. Two homes with the same id share one credential, and one refresh can log out the other.
 - No token and no email are printed.
+- `--expiry` prints only the earliest access expiry, in epoch seconds. It prints nothing when no expiry is known.
 
 The check is read-only. It never refreshes. Launching Codex is what can trigger
 a refresh, and for a copied credential that rotation can log out the source.
@@ -186,6 +187,18 @@ The function checks one profile, so an expired unrelated home does not block
 the launch. `--ask` stops an expired credential. An expiring credential prints a
 warning and asks, default no, because launching can refresh the token and log
 out a copy. In a non-interactive shell, expiring refuses without asking.
+
+**Automatic stop.** The script asks whether the credential is borrowed. The default
+is yes in auth mode and no in config mode. With yes, the last line becomes:
+
+```sh
+  local expiry=$(~/.local/bin/codex-profile-check --expiry "$HOME/.codex-work")
+  CODEX_HOME="$HOME/.codex-work" _run_until_deadline "$expiry" codex "$@"
+```
+
+The session then ends 15 minutes before the expiry. Codex 0.179.0 renews 5
+minutes before it. The section on `run-until-deadline` in the
+`manage-claude-profile` skill gives the behaviour and the limits.
 
 Both modes also offer to add the alias or function to `~/.zshrc.local`, the
 machine-local file that `~/.zshrc` sources. A linked `~/.zshrc` belongs to

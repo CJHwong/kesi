@@ -927,17 +927,43 @@ run_config_mode() {
   fi
 }
 
+# Install the two parts of the automatic stop: the launcher at a fixed path, and
+# the shell function that every launch function shares.
+install_session_deadline() {
+  local shared_scripts="$script_dir"
+  local bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+  local target="$bin_dir/run-until-deadline"
+  local helper_body
+
+  helper_body="$(command cat "$shared_scripts/session-deadline.zsh")" || return 1
+  command mkdir -p "$bin_dir" || return 1
+  command cp "$shared_scripts/run-until-deadline" "$target" || return 1
+  command chmod 755 "$target" || return 1
+  printf 'installed: %s\n' "$target"
+  printf 'The launch function needs this shared function:\n%s\n' "$helper_body"
+  # A declined or refused write is not fatal: the text above can go in by hand.
+  install_shell_snippet "session-deadline _run_until_deadline" "$helper_body" || true
+}
+
 # Print the launch function that goes into the shell file. Arguments: function
 # name, quoted check command, quoted profile path. `--yes` skips the prompt and
 # keeps the expired-credential stop, because `--gate` lets an expiring one pass.
+# A fourth argument of true adds the automatic stop before the expiry.
 # The tests call this function.
 build_launch_function() {
   local function_name="$1"
   local check_path="$2"
   local target_path="$3"
 
-  printf '%s() {\n  # --yes: no prompt, but an expired credential still stops the launch.\n  local check=--ask\n  [[ $1 == --yes ]] && { check=--gate; shift; }\n  %s --quiet "$check" %s || return 1\n  CLAUDE_CONFIG_DIR=%s claude "$@"\n}' \
-    "$function_name" "$check_path" "$target_path" "$target_path"
+  local stop_early="${4:-false}"
+  local launch="CLAUDE_CONFIG_DIR=$target_path claude"
+
+  if [ "$stop_early" = true ]; then
+    launch="local expiry=\$($check_path --expiry $target_path)"$'\n'"  CLAUDE_CONFIG_DIR=$target_path _run_until_deadline \"\$expiry\" claude"
+  fi
+
+  printf '%s() {\n  # --yes: no prompt, but an expired credential still stops the launch.\n  local check=--ask\n  [[ $1 == --yes ]] && { check=--gate; shift; }\n  %s --quiet "$check" %s || return 1\n  %s "$@"\n}' \
+    "$function_name" "$check_path" "$target_path" "$launch"
 }
 
 # Sourcing the file loads the functions and runs nothing. The tests rely on this.
@@ -989,7 +1015,16 @@ if [[ "$alias_name" =~ ^claude-[[:alnum:]][[:alnum:]_.-]*$ ]]; then
   if ask_yes_no "Emit a launch function that checks expiry first, instead of an alias?" n; then
     check_path="$(printf '%q' "$script_dir/claude-profile-check")"
     target_path="$(printf '%q' "$target_dir")"
-    snippet_body="$(build_launch_function "$alias_name" "$check_path" "$target_path")"
+    # A copied credential has another owner. A login of its own renews safely.
+    stop_default=n
+    [ "$setup_mode" = "auth" ] && stop_default=y
+    stop_early=false
+    printf 'A borrowed credential must not renew here, or its owner is logged out.\n'
+    if ask_yes_no "Is it borrowed? Yes stops each session 15 minutes before the expiry." "$stop_default"; then
+      install_session_deadline || fail "could not install run-until-deadline"
+      stop_early=true
+    fi
+    snippet_body="$(build_launch_function "$alias_name" "$check_path" "$target_path" "$stop_early")"
     printf 'Optional shell function (checks expiry, then launches):\n%s\n' "$snippet_body"
   else
     snippet_body="alias $alias_name='CLAUDE_CONFIG_DIR=$target_dir claude'"

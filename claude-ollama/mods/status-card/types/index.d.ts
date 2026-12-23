@@ -27,6 +27,8 @@ declare module 'claude-code' {
       state: Shaped<CardState>
       activity: Shaped<Activity | null>
       ledger: Shaped<Ledger>
+      // What other sessions left behind in this project.
+      earlier: Shaped<Made[]>
     }
   }
 }

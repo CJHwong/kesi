@@ -43,12 +43,16 @@ const USAGE = {
   cache_read_input_tokens: 0,
 }
 
-function standInForEngine(on: On) {
+const KEPT = 'left behind in /u/me/app'
+
+function standInForEngine(on: On, entries: Record<string, unknown> = {}) {
   const seen = { prompts: [] as unknown[], replies: [JSON.stringify(CARD)] }
   const rows = [{ role: 'user', text: 'ship it', uuid: 'row-1', toolUses: [] }]
   const clock = mock.clock(on)
+  mock.store(on, entries)
   on('command.register', () => ({ value: { command: 'card' } }))
   on('session.cwd', () => ({ value: '/u/me/app' }) as never)
+  on('session.root', () => ({ value: '/u/me/app' }) as never)
   on('env.get', () => ({ value: '/u/me' }) as never)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -196,5 +200,42 @@ test('sent, deleted and left behind come from the commands, without Haiku', asyn
   expect(third.texts).toContain('MERGED (error)')
   await third.ui.unmount()
   expect(seen.prompts).toHaveLength(haikuCalls)
+  await $.command.run(TYPED)
+})
+
+test('what other sessions left behind is shown until it is gone or forgotten', async ($, on) => {
+  const spare = { kind: 'folder', name: '/u/me/spare' }
+  const old = { kind: 'folder', name: '/u/me/old' }
+  const { clock } = standInForEngine(on, {
+    [KEPT]: [spare, old],
+    'left behind in /u/me/other': [{ kind: 'folder', name: '/u/me/elsewhere' }],
+  })
+  on('tool.call', () => ({ result: {}, text: '' }) as never)
+  on('fs.exists', (_, e) => ({ value: (e as { path: string }).path !== '/u/me/old' }) as never)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'mkdir ~/fresh' })
+  await $.command.run(TYPED)
+  await clock.settle()
+
+  const ui = await $.ui.mount(PANE)
+  const texts = async () => (await ui.findAll({ type: 'Text' })).map(part => part.text).join('|')
+  const [own = '', earlier = ''] = (await texts()).split('Left behind earlier')
+  expect(own).toContain('folder ~/fresh')
+  expect(earlier).toContain('folder ~/spare')
+  expect(earlier).not.toMatch(/~.(?:fresh|old|elsewhere)/)
+
+  await ui.press({ key: 'forget' })
+  await clock.settle()
+  expect(await texts()).not.toContain('Left behind earlier')
+  await ui.unmount()
+  await $.command.run(TYPED)
+  // Opening it again reads the saved list: what was forgotten stays away.
+  await $.command.run(TYPED)
+  await clock.settle()
+  const again = await $.ui.mount(PANE)
+  const after = (await again.findAll({ type: 'Text' })).map(part => part.text).join('|')
+  expect(after).toContain('folder ~/fresh')
+  expect(after).not.toContain('spare')
+  await again.unmount()
   await $.command.run(TYPED)
 })

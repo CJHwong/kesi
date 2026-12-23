@@ -3,7 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Activity, CardState, Deed, Ledger, Made } from '../types'
 import { activityOf, CARD_SCHEMA, parseCard, promptFor, rowsSince, RULES } from './card'
-import { actsIn, madeIn, merge } from './ledger'
+import { actsIn, madeIn, merge, without } from './ledger'
 import type { Place } from './ledger'
 
 const PANE = 'status-card'
@@ -30,12 +30,52 @@ const NOTHING: Ledger = { deeds: [], made: [], isLong: false }
 const ledgerAtom = atom({ plugin: 'status-card', key: 'ledger' } as const, NOTHING, {
   shape: 'ledger-1',
 })
+const earlierAtom = atom({ plugin: 'status-card', key: 'earlier' } as const, [] as Made[], {
+  shape: 'earlier-1',
+})
+const MAX_KEPT = 100
+// Another session writes in milliseconds, so a few tries are plenty.
+const SAVE_TRIES = 5
 // Enough for a long day, and a bound for the memory.
 const MAX_DEEDS = 200
 const SHORT_LIST = 5
 
 async function placeOf($: EngineInterface): Promise<Place> {
   return { cwd: await $.session.cwd(), home: (await $.env.get('HOME')) ?? '' }
+}
+
+// Sessions of one project share a list. It holds paths, so it stays on this machine.
+async function listKey($: EngineInterface): Promise<string> {
+  return `left behind in ${await $.session.root()}`
+}
+
+// Another session can write between the read and the write: then read again.
+async function changeKept($: EngineInterface, change: (kept: Made[]) => Made[]): Promise<void> {
+  const key = await listKey($)
+
+  for (let tries = 0; tries < SAVE_TRIES; tries += 1) {
+    const { value, version } = await $.store.get(key, { isVersioned: true })
+    const kept = change((value as Made[] | undefined) ?? []).slice(-MAX_KEPT)
+    const { isSet } = await $.store.set(key, kept, { ifVersion: version })
+
+    if (isSet) {
+      return
+    }
+  }
+
+  throw new Error(`the list of what is left behind stayed busy for ${SAVE_TRIES} tries`)
+}
+
+async function loadEarlier($: EngineInterface): Promise<void> {
+  const kept = ((await $.store.get(await listKey($))) as Made[] | undefined) ?? []
+  const { made } = await read($, ledgerAtom)
+  await update($, earlierAtom, () => without(kept, made))
+}
+
+async function forgetEarlier($: EngineInterface): Promise<void> {
+  const earlier = await read($, earlierAtom)
+  await changeKept($, kept => without(kept, earlier))
+  await update($, earlierAtom, () => [])
 }
 
 type Call = { tool: string; input: Record<string, unknown>; byAgent: boolean; isFailed: boolean }
@@ -59,6 +99,11 @@ async function record($: EngineInterface, call: Call): Promise<void> {
     deeds: [...ledger.deeds, ...deeds].slice(-MAX_DEEDS),
     made: merge(ledger.made, fresh),
   }))
+
+  // At once, not when the session ends: a crash must not lose it.
+  if (fresh.length > 0) {
+    await changeKept($, kept => merge(kept, fresh))
+  }
 }
 
 async function isThere($: EngineInterface, { kind, name, repo }: Made): Promise<boolean> {
@@ -74,15 +119,22 @@ async function isThere($: EngineInterface, { kind, name, repo }: Made): Promise<
 // What is gone leaves the list. What cannot be checked stays on it.
 async function checkMade($: EngineInterface): Promise<void> {
   const { made } = await read($, ledgerAtom)
-  const checks = await Promise.all(made.map(one => isThere($, one).catch(() => true)))
-  const gone = new Set(made.filter((_, index) => checks[index] === false).map(({ name }) => name))
+  const all = [...made, ...(await read($, earlierAtom))]
+  const checks = await Promise.all(all.map(one => isThere($, one).catch(() => true)))
+  const gone = all.filter((_, index) => checks[index] === false)
 
-  if (gone.size > 0) {
-    await update($, ledgerAtom, ledger => ({
-      ...ledger,
-      made: ledger.made.filter(({ name }) => !gone.has(name)),
-    }))
+  if (gone.length === 0) {
+    return
   }
+
+  await update($, ledgerAtom, ledger => ({ ...ledger, made: without(ledger.made, gone) }))
+  await update($, earlierAtom, earlier => without(earlier, gone))
+  await changeKept($, kept => without(kept, gone))
+}
+
+async function showLeftovers($: EngineInterface): Promise<void> {
+  await loadEarlier($)
+  await checkMade($)
 }
 
 async function writeCard($: EngineInterface): Promise<void> {
@@ -207,7 +259,7 @@ export const register: Register = on => {
 
     await $.ui.open({ id: PANE, title: TITLE })
     isPaneOpen = true
-    await checkMade($)
+    await showLeftovers($)
     void refresh($)
 
     return { text: 'Status card opened.', isTextDisplayOnly: true }
@@ -237,6 +289,7 @@ export const register: Register = on => {
     )
     const activity = await read($, activityAtom)
     const { deeds, made, isLong } = await read($, ledgerAtom)
+    const earlier = await read($, earlierAtom)
     const shownDeeds = deeds.slice(isLong ? 0 : -SHORT_LIST).reverse()
     const { home } = await placeOf($)
     // The pane is drawn, so it is open: a reload forgets the flag, not the pane.
@@ -309,6 +362,17 @@ export const register: Register = on => {
           </Box>
         )}
         {section('Left behind', '-', made.map(one => nameOf(one, home)))}
+        {section('Left behind earlier', '-', earlier.map(one => nameOf(one, home)))}
+        {earlier.length > 0 && (
+          <Button
+            key="forget"
+            hotkey="f"
+            plain
+            dimColor
+            label="forget these"
+            onPress={() => forgetEarlier($)}
+          />
+        )}
         <Box flexDirection="row" gap={1} marginTop={1}>
           <Text dimColor>
             {isUpdating ? 'Haiku is writing…' : `Haiku ${age}, ${(tokens / 1000).toFixed(1)}k tokens`}

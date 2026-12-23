@@ -282,6 +282,12 @@ function keyOf({ kind, name, repo }: Made): string {
   return kind === 'branch' ? `branch ${repo} ${name}` : name
 }
 
+export function without(all: Made[], some: Made[]): Made[] {
+  const keys = new Set(some.map(keyOf))
+
+  return all.filter(made => !keys.has(keyOf(made)))
+}
+
 // A file in a listed folder goes with the folder, so only the folder is shown.
 export function merge(known: Made[], fresh: Made[]): Made[] {
   const all = [...new Map([...known, ...fresh].map(made => [keyOf(made), made])).values()]

@@ -44,6 +44,8 @@ The lower half needs no refresh and no tokens. The mod reads it from the command
   Press `a` for all. It leaves out scratch files.
 - **Left behind**: worktrees, branches, scratch folders and new folders outside the
   project. An entry goes away when the thing does.
+- **Left behind earlier**: the same, from other sessions in this project. Press `f` to
+  forget what you keep on purpose. The list is a file on your machine.
 
 It is a log, not a guard. It misses what a script does inside, and it cannot know if
 something can be undone.

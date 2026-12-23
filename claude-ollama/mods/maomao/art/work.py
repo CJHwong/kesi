@@ -64,22 +64,18 @@ def typing(left_down):
 
 def sniffing(step):
     def draw(d):
-        side(
-            d,
-            hip=(13, 10),
-            chest=(24, 14),
-            head=(31 + step, 12.6),
-            feet=(11, 16, 24, 28),
-            tail_=((11, 9), (6, 9), (3, 6), (5 + step * 2, 2)),
-            eye=None,
-            thin=4.8,
-        )
-        x = 41 + step * 2
-        line(d, [(x + 5, 16), (x + 8, 19)], 2.4, DUNGL)
-        ell(d, x, 12, 7, 7.2, GOLD)
-        ell(d, x, 12, 5.4, 5.6, PAPER)
-        ell(d, x, 12, 3.4, 4, EYE)
-        box(d, x - 1, 7 * R, 3, 4 * R, PUPIL)
+        cat(d, "right")
+        x = 34 + step * 2  # even, so the rim and the glass share no cell with a third color
+        arm(d, [(25, 18), (33, 18), (x + 5, 18)])
+        for down in range(5):  # the handle, clear of her body
+            box(d, x + 6 + down * 2, (9 + down) * R, 4, 2 * R, DUNGL)
+        for inset, top in ((0, 3), (2, 1), (4, 0)):
+            box(d, x - 8 + inset, top * R, 16 - inset * 2, (11 - top * 2) * R, GOLD)
+        box(d, x - 4, 2 * R, 8, 7 * R, PAPER)
+        box(d, x - 6, 3 * R, 12, 5 * R, PAPER)
+        box(d, x - 2, 6 * R, 4, 2 * R, DUNG)  # a paw print: the clue
+        for toe, row in ((-5, 4), (-1, 3), (3, 4)):
+            box(d, x + toe, row * R, 2, 2 * R, DUNG)
 
     return draw
 

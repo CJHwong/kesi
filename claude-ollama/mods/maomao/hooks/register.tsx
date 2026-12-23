@@ -18,19 +18,22 @@ import type { Topic } from './grumbles'
 import { isFreeToPlay, isTestCommand, lookOf, NAP_AFTER_MS, reactionTo } from './mood'
 import type { Moment, Reaction } from './mood'
 import { EVENT_SHOW, FEELINGS, greeting, MOMENTS, NEWS, PETTINGS } from './scenes'
-import { dayOf, feelingOf, isQuestion, newsOf } from './senses'
+import { dayOf, isQuestion, newsOf } from './senses'
 import { addSpeech, slide } from './stage'
-import { WIDTH } from './steps'
+import { stillOf, WIDTH } from './steps'
 import type { Step } from './steps'
 import { CATCHES, HOLE_PREVIEW, isTrick, SHOW, TRICK_NAMES, TRICKS } from './tricks'
 import type { Trick } from './tricks'
 import { endingOf, endingsIn, taskStartedBy } from './watch'
+import { feelingOf } from './words'
 
 const HIDDEN_KEY = 'isHidden'
 const SIDE_KEY = 'side'
 const COAT_KEY = 'coat'
 const QUIET_KEY = 'isQuiet'
 const TICK_MS = 1500
+// Nobody looks: she holds still, and only checks for news now and then.
+const AWAY_TICK_MS = 10_000
 const REACTION_MS = 12_000
 const SMALL_WIDTH = 12
 // A button keeps one column at its left.
@@ -92,6 +95,8 @@ let pettedAt = -Infinity
 let nextTrickAt = Infinity
 let stepsLeft: Step[] = []
 let stepTimer: { cancel: () => void } | null = null
+let ticker: { cancel: () => void } | null = null
+let isAway = false
 let reaction: { kind: Reaction; until: number } | null = null
 
 function sizeFor(columns: number): Size | null {
@@ -220,8 +225,34 @@ async function planTrick($: EngineInterface): Promise<void> {
 
 async function play($: EngineInterface, steps: Step[]): Promise<void> {
   reaction = null
-  setSteps([...steps])
+  setSteps(isAway ? stillOf(steps) : [...steps])
   await playStep($)
+}
+
+function startTicking($: EngineInterface): void {
+  ticker?.cancel()
+  ticker = $.clock.every(isAway ? AWAY_TICK_MS : TICK_MS, async () => {
+    await refreshLook($)
+    await fillSilence($)
+  })
+}
+
+async function lookAway($: EngineInterface): Promise<void> {
+  isAway = true
+  startTicking($)
+  await (stepsLeft.length > 0 ? play($, stepsLeft) : refreshLook($))
+}
+
+async function comeBack($: EngineInterface): Promise<void> {
+  if (!isAway) {
+    return
+  }
+
+  isAway = false
+  setSteps([])
+  await planTrick($)
+  startTicking($)
+  await refreshLook($)
 }
 
 async function playStep($: EngineInterface): Promise<void> {
@@ -243,6 +274,7 @@ async function playStep($: EngineInterface): Promise<void> {
 }
 
 async function pet($: EngineInterface): Promise<void> {
+  await comeBack($)
   const now = await $.clock.now()
   petCount = now - pettedAt < PET_MEMORY_MS ? petCount + 1 : 0
   pettedAt = now
@@ -251,6 +283,8 @@ async function pet($: EngineInterface): Promise<void> {
 
 // Nobody waits for this: a key must never be slow because of her.
 async function noticeTyping($: EngineInterface): Promise<void> {
+  // A terminal may forget to say that somebody is back. A key says it too.
+  await comeBack($)
   const now = await $.clock.now()
   const wasTyping = now < typingUntil
   typingUntil = now + TYPING_MS
@@ -293,7 +327,8 @@ async function refreshLook($: EngineInterface): Promise<void> {
     return
   }
 
-  tick += 1
+  // The tick moves her, so without one she sits still.
+  tick += isAway ? 0 : 1
   const moment = await momentOf($)
   const isEmptied = contextBefore - moment.contextPercent >= EMPTIED_PERCENT
   contextBefore = moment.contextPercent
@@ -305,7 +340,7 @@ async function refreshLook($: EngineInterface): Promise<void> {
 
   const isDue = (await $.clock.now()) >= nextTrickAt
 
-  if (isDue && isFreeToPlay(moment) && !(await read($, hiddenAtom))) {
+  if (isDue && !isAway && isFreeToPlay(moment) && !(await read($, hiddenAtom))) {
     await play($, TRICKS[deck.deal('trick', TRICK_NAMES) as Trick])
 
     return
@@ -423,9 +458,16 @@ export const register: Register = on => {
     const isQuiet = (await $.store.get(QUIET_KEY)) === true
     await update($, quietAtom, () => isQuiet)
     await planTrick($)
-    $.clock.every(TICK_MS, () => refreshLook($))
-    $.clock.every(TICK_MS, () => fillSilence($))
+    isAway = (await $.state.get({ plugin: 'engine', key: 'focus' })).value === 'blurred'
+    startTicking($)
     await play($, greeting(new Date(lastActiveAt).getHours()))
+
+    return next(e)
+  })
+
+  // A terminal that does not report its focus stays `unknown`, and she keeps moving.
+  on('state.set', { plugin: 'engine', key: 'focus' }, async ($, e, next) => {
+    await (e.value === 'blurred' ? lookAway($) : comeBack($))
 
     return next(e)
   })

@@ -136,3 +136,12 @@ export const away = (ms: number) => step('calm', ms, '', WIDTH)
 export function walkIn(): Step[] {
   return walk(STEPS, -WIDTH, 0)
 }
+
+const HELD_MS = 8000
+
+// A scene for nobody in front: its last words, held, and no movement.
+export function stillOf(steps: readonly Step[]): Step[] {
+  const told = steps.findLast(({ says }) => says !== '')
+
+  return told === undefined ? [] : [{ ...told, shift: 0, ms: HELD_MS }]
+}

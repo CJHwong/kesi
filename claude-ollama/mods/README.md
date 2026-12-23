@@ -70,6 +70,7 @@ She follows the session:
 | A session starts | walks in and greets you |
 | You type | pricks up her ears |
 | You send thanks, or blame | purrs, or turns her back |
+| You say hello, good night, sorry, or that she is cute | greets you, yawns, forgives you, or agrees |
 | Claude thinks, reads, edits, searches, tests, installs, removes or uses the web | does the same, in her way |
 | Claude's reply ends with a question | holds up a paw until you answer: `your turn` |
 | A background command runs | waits at a mouse hole and says how many run |
@@ -83,12 +84,15 @@ She follows the session:
 | The conversation was compacted or cleared | squeezes out of a jar |
 | The context is 70% full | lies on her back with a full belly |
 | A usage limit is 90% used | looks at an empty bowl |
+| You look at another window or pane | holds still, and shows only news such as `your turn` |
 | Nothing happens | naps and dreams, has coffee in the morning, watches the moon at night |
 | Christmas, New Year, Lunar New Year, Halloween | dresses for it |
 
 She reads all of this on your machine. She looks at the first words of a short message
-for thanks or blame, and keeps nothing. While you type, she sees that you type, not what.
-A task you stop is no news. She only knows the tasks that started after the mod was
+for thanks, blame and the like, in English and Taiwan Chinese (`maomao/hooks/words.ts`), and
+keeps nothing. While you type, she sees that you type, not what.
+She holds still only where the terminal reports its focus. In tmux, that needs
+`set -g focus-events on`. A task you stop is no news. She only knows the tasks that started after the mod was
 loaded.
 
 The cat needs a font with sextant blocks (Unicode 13). In a narrow terminal it

@@ -1,8 +1,9 @@
 import type { Look, Pose } from '../types'
 import type { Topic } from './grumbles'
-import type { Day, Feeling, News } from './senses'
+import type { Day, News } from './senses'
 import { loop, step, walkIn } from './steps'
 import type { Step } from './steps'
+import type { Feeling } from './words'
 
 // What she does for as long as something lasts, one pose per tick.
 export const WORK: Partial<Record<Topic, readonly Pose[]>> = {
@@ -47,6 +48,11 @@ export const NEWS: Record<News, Step[]> = {
 export const FEELINGS: Record<Feeling, Step[]> = {
   thanked: loop(['purr1', 'purr2'], 14, 420, 'purrrr'),
   scolded: [...loop(['sulk1', 'sulk2'], 12, 420, 'hmpf'), step('left', 900, 'fine.')],
+  sorry: [step('left', 1200, 'hm.'), step('slow1', 700), step('slow2', 1300), step('happy', 1500, 'forgiven')],
+  adored: [...loop(['cute1', 'cute2'], 8, 420, 'I know'), step('happy', 1200, 'hehe')],
+  laughed: loop(['happy', 'calm'], 8, 350, 'hehe'),
+  greeted: [step('blink', 300), step('happy', 1800, 'hi hi'), step('calm', 900)],
+  leaving: [step('yawn', 1300, 'night'), ...loop(['loaf1', 'loaf2'], 6, 900, 'night')],
 }
 export const MOMENTS = {
   stopped: [step('frozen', 2200, 'ok, ok'), step('calm', 1200, 'did nothing')],

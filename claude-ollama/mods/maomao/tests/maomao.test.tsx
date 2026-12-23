@@ -6,11 +6,12 @@ import { COAT_NAMES, coatAfter, COATS } from '../hooks/coats'
 import { CLAIMS, Deck, grumble, LINES, nameOf, OPENERS, topicOf, VERDICTS } from '../hooks/grumbles'
 import { isFreeToPlay, lookOf, reactionTo } from '../hooks/mood'
 import { EVENT_SHOW, greeting, PETTINGS } from '../hooks/scenes'
-import { dayOf, feelingOf, isQuestion, newsOf } from '../hooks/senses'
+import { dayOf, isQuestion, newsOf } from '../hooks/senses'
 import { addSpeech, slide } from '../hooks/stage'
 import { WIDTH } from '../hooks/steps'
 import { CATCHES, HOLE_PREVIEW, SHOW, TRICK_NAMES, TRICKS } from '../hooks/tricks'
 import { endingOf, endingsIn, taskStartedBy } from '../hooks/watch'
+import { feelingOf, WORDS } from '../hooks/words'
 
 const CALM = {
   reaction: null,
@@ -548,6 +549,39 @@ test('she knows thanks, blame, news and the calendar', () => {
   expect(dayOf(new Date(2026, 6, 15))).toBe(null)
 })
 
+test('she reads feelings in English and in Taiwan Chinese', () => {
+  const said = {
+    scolded: ['nice try', 'You broke it', '不行！', '怎麼又壞了', '不對，是另一個檔案'],
+    sorry: ['Sorry, my typo', '對不起', '不好意思，我貼錯了'],
+    adored: ['so cute!', '好可愛喔', '哇，好可愛'],
+    thanked: ['ok thanks', 'it works!', '好，謝謝', '辛苦了', '不錯', '太厲害了吧'],
+    laughed: ['haha', 'LOL', '哈哈哈哈', '笑死'],
+    greeted: ['hi', 'Good morning!', '早安～', '哈囉 maomao', '你好啊'],
+    leaving: ['good night', '晚安', '好，收工！', '掰掰'],
+  }
+
+  for (const [feeling, messages] of Object.entries(said)) {
+    expect(messages.map(message => [message, feelingOf(message)])).toEqual(messages.map(message => [message, feeling]))
+  }
+})
+
+test('plain work stirs no feeling', () => {
+  const plain = [
+    'type the text', 'highlight the row', 'hello world page is blank', 'goodbye email template', 'no-op the hook',
+    'notify the team', 'cool down timer', 'badge color', '你好像沒有存檔', '早上的 log 在哪', '不要刪掉 log', '好的',
+    '不行的話用另一個', '下班前部署', '強制推送', '水平置中', '錯誤訊息改中文', '再見到這個錯誤就停', 'yes', 'nicely format it',
+  ]
+
+  expect(plain.filter(message => feelingOf(message) !== null)).toEqual([])
+})
+
+test('the dictionary stays small and says nothing twice', () => {
+  const words = Object.values(WORDS).flatMap(({ opens = [], alone = [] }) => [...opens, ...alone])
+
+  expect(new Set(words).size).toBe(words.length)
+  expect(words.length).toBeLessThan(300)
+})
+
 test('what needs you comes before what runs, and that before the work', () => {
   const busy = { ...CALM, isWorking: true, topic: 'read', tasks: 1, kittens: 2 } as const
   const poses = (moment: Parameters<typeof lookOf>[0]) =>
@@ -560,6 +594,44 @@ test('what needs you comes before what runs, and that before the work', () => {
   expect(lookOf({ ...CALM, isTyping: true }).pose).toBe('perk1')
   expect(lookOf({ ...CALM, limitPercent: 93 }).says).toBe('limit 93%')
   expect(poses({ ...CALM, day: 'christmas' })).toEqual(new Set(['santa1', 'santa2']))
+})
+
+test('she holds still while nobody looks, but still tells the news', async ($, on) => {
+  const clock = standInForEngine(on)
+  on('tool.call', () => ({ isError: true, result: undefined, text: 'no' }) as never)
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('state.get', { plugin: 'engine', key: 'focus' }, () => ({ value: { value: 'blurred', version: 1 } }))
+  const drawing = async () => {
+    const ui = await $.ui.mount(CELL)
+    const parts = await ui.findAll({ type: 'Text' })
+    await ui.unmount()
+
+    return parts.map(part => part.text).join('|')
+  }
+  const drawingsIn = async (seconds: number) => {
+    const seen = new Set<string>()
+
+    for (let second = 0; second < seconds; second += 1) {
+      await clock.advance(1000)
+      seen.add(await drawing())
+    }
+
+    return seen.size
+  }
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ ...TYPED, args: 'right' })
+  await clock.advance(GREETING_MS)
+  await clock.advance(20_000)
+  expect(await drawingsIn(100)).toBe(1)
+  await $.tool.call({ tool: 'Bash', command: 'make' })
+  expect(await drawing()).toContain('was that me?')
+  await $.turn.complete({ turnId: 'turn-1', reason: 'answer', answer: 'Shall I?' } as never)
+  await clock.advance(20_000)
+  expect(await drawing()).toContain('your turn')
+
+  // Who pets her is there.
+  await $.command.run({ ...TYPED, args: '' })
+  expect(await drawingsIn(100)).toBeGreaterThan(1)
 })
 
 test('each event has its scene', async ($, on) => {

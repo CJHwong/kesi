@@ -41,9 +41,11 @@ Claude Haiku, and uses tokens. Nothing goes anywhere else.
 The lower half needs no refresh and no tokens. The mod reads it from the commands:
 
 - **Sent and deleted**: pushes, merges, messages, deploys and deletions, the newest five.
-  Press `a` for all. It leaves out scratch files.
+  Press `a` for all, with every name. It leaves out scratch files and refused commands.
+  `To Trash` means that `rm` is an alias for a trash command in your shell. The mod asks
+  your shell once.
 - **Left behind**: worktrees, branches, scratch folders and new folders outside the
-  project. An entry goes away when the thing does.
+  project that the session made. An entry goes away when the thing does.
 - **Left behind earlier**: the same, from other sessions in this project. Press `f` to
   forget what you keep on purpose. The list is a file on your machine.
 

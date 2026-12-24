@@ -162,14 +162,20 @@ test('the live line names the running tool call and leaves with the turn', async
 
 test('sent, deleted and left behind come from the commands, without Haiku', async ($, on) => {
   const { seen, clock } = standInForEngine(on)
-  const there = new Set(['/tmp/work', '/u/me/spare'])
-  on('tool.call', (_, e) =>
-    ({ result: {}, text: '', isError: String((e as { command?: string }).command).includes('merge') }) as never,
-  )
+  const there = new Set(['/u/me/Movies'])
+  on('tool.call', (_, e) => {
+    const command = String((e as { command?: string }).command)
+    if (command.startsWith('mkdir')) ['/tmp/work', '/u/me/spare'].forEach(path => there.add(path))
+    const text = command.includes('refused') ? 'PreToolUse:Bash hook error: no' : 'Exit code 1'
+
+    return { result: {}, text, isError: /merge|refused/.test(command) } as never
+  })
   on('fs.exists', (_, e) => ({ value: there.has((e as { path: string }).path) }) as never)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const run = (command: string) => $.tool.call({ tool: 'Bash', command })
-  await run('mkdir -p /tmp/work ~/spare && git push')
+  await run('mkdir -p /tmp/work ~/spare ~/Movies && git push')
+  await run('rm ~/refused')
+  await run('rm ~/old/a ~/old/b')
   await run('gh pr merge 5')
   await $.command.run(TYPED)
   await clock.settle()
@@ -182,9 +188,15 @@ test('sent, deleted and left behind come from the commands, without Haiku', asyn
   }
 
   const first = await pane()
-  expect(first.texts).toContain('PUSHED')
-  expect(first.texts).toContain('MERGED (error)')
+  expect(first.texts).toContain('Pushed')
+  expect(first.texts).toContain('Merged')
+  expect(first.texts).toContain('not sure it worked')
+  expect(first.texts).toContain('2 items from ~/old')
+  expect(first.texts).toContain('a, b')
+  expect(first.texts).not.toContain('refused')
   expect(first.texts).toContain('folder ~/spare')
+  // It was there before the command ran, so the session did not make it.
+  expect(first.texts).not.toContain('Movies')
   await first.ui.unmount()
 
   there.delete('/tmp/work')
@@ -193,11 +205,11 @@ test('sent, deleted and left behind come from the commands, without Haiku', asyn
   const second = await pane()
   expect(second.texts).not.toContain('/tmp/work')
   expect(second.texts).toContain('folder ~/spare')
-  expect(second.texts).not.toContain('MERGED')
+  expect(second.texts).not.toContain('Merged')
   await second.ui.press({ key: 'all-deeds' })
   await second.ui.unmount()
   const third = await pane()
-  expect(third.texts).toContain('MERGED (error)')
+  expect(third.texts).toContain('Merged')
   await third.ui.unmount()
   expect(seen.prompts).toHaveLength(haikuCalls)
   await $.command.run(TYPED)
@@ -210,8 +222,13 @@ test('what other sessions left behind is shown until it is gone or forgotten', a
     [KEPT]: [spare, old],
     'left behind in /u/me/other': [{ kind: 'folder', name: '/u/me/elsewhere' }],
   })
-  on('tool.call', () => ({ result: {}, text: '' }) as never)
-  on('fs.exists', (_, e) => ({ value: (e as { path: string }).path !== '/u/me/old' }) as never)
+  const gone = new Set(['/u/me/old', '/u/me/fresh'])
+  on('tool.call', () => {
+    gone.delete('/u/me/fresh')
+
+    return { result: {}, text: '' } as never
+  })
+  on('fs.exists', (_, e) => ({ value: !gone.has((e as { path: string }).path) }) as never)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Bash', command: 'mkdir ~/fresh' })
   await $.command.run(TYPED)

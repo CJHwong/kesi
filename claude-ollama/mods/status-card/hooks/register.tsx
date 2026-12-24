@@ -3,7 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Activity, CardState, Deed, Ledger, Made } from '../types'
 import { activityOf, CARD_SCHEMA, parseCard, promptFor, rowsSince, RULES } from './card'
-import { actsIn, madeIn, merge, without } from './ledger'
+import { actsIn, madeIn, merge, shortPath, wasRefused, without } from './ledger'
 import type { Place } from './ledger'
 
 const PANE = 'status-card'
@@ -28,7 +28,7 @@ const activityAtom = atom(
 
 const NOTHING: Ledger = { deeds: [], made: [], isLong: false }
 const ledgerAtom = atom({ plugin: 'status-card', key: 'ledger' } as const, NOTHING, {
-  shape: 'ledger-1',
+  shape: 'ledger-2',
 })
 const earlierAtom = atom({ plugin: 'status-card', key: 'earlier' } as const, [] as Made[], {
   shape: 'earlier-1',
@@ -78,22 +78,53 @@ async function forgetEarlier($: EngineInterface): Promise<void> {
   await update($, earlierAtom, () => [])
 }
 
-type Call = { tool: string; input: Record<string, unknown>; byAgent: boolean; isFailed: boolean }
+type Call = { tool: string; input: Record<string, unknown>; byAgent: boolean }
+type Before = { place: Place; fresh: Made[] }
+
+let rmAlias: Promise<boolean> | null = null
+
+// Asked once, at the first rm. Without an answer, rm counts as a real deletion.
+async function askForRmAlias($: EngineInterface): Promise<boolean> {
+  const shell = (await $.env.get('SHELL')) ?? '/bin/sh'
+  const { stdout } = await $.process.run([shell, '-ic', 'alias rm'], { timeoutMs: 3000 })
+
+  return /^(?:alias )?rm[ =]['"]?\S*trash/m.test(stdout)
+}
+
+// Before the call runs: what is already there was not made by it.
+async function lookBefore($: EngineInterface, { tool, input }: Call): Promise<Before> {
+  const place = await placeOf($)
+  const candidates = madeIn(tool, input, place)
+  const checks = await Promise.all(
+    candidates.map(one => one.kind !== 'branch' && $.fs.exists(one.name).catch(() => false)),
+  )
+
+  return { place, fresh: candidates.filter((_, index) => checks[index] === false) }
+}
 
 // From the command itself, so it is free, and no model can word it differently.
-async function record($: EngineInterface, call: Call): Promise<void> {
-  const place = await placeOf($)
+async function record(
+  $: EngineInterface,
+  { tool, input, byAgent }: Call,
+  before: Before,
+  isUnsure: boolean,
+): Promise<void> {
+  const { fresh } = before
   const { made } = await read($, ledgerAtom)
-  const { tool, input, byAgent, isFailed } = call
+
+  if (/\brm\b/.test(String(input.command))) {
+    rmAlias ??= askForRmAlias($).catch(() => false)
+  }
+
+  const place = { ...before.place, isRmTrash: (await rmAlias) ?? false }
   const acts = actsIn(tool, input, place, made)
-  const fresh = madeIn(tool, input, place)
 
   if (acts.length === 0 && fresh.length === 0) {
     return
   }
 
   const at = await $.clock.now()
-  const deeds = acts.map((act): Deed => ({ ...act, at, byAgent, isFailed }))
+  const deeds = acts.map((act): Deed => ({ ...act, at, byAgent, isUnsure }))
   await update($, ledgerAtom, ledger => ({
     ...ledger,
     deeds: [...ledger.deeds, ...deeds].slice(-MAX_DEEDS),
@@ -208,14 +239,12 @@ function timeOf(milliseconds: number): string {
   return new Date(milliseconds).toTimeString().slice(0, 5)
 }
 
-function markOf({ mark, byAgent, isFailed }: Deed): string {
-  return [mark, byAgent && '(agent)', isFailed && '(error)'].filter(Boolean).join(' ')
+function notesOf({ byAgent, isUnsure }: Deed): string {
+  return [byAgent && ' (by an agent)', isUnsure && ' (not sure it worked)'].filter(Boolean).join('')
 }
 
 function nameOf({ kind, name, repo }: Made, home: string): string {
-  const short = home !== '' && name.startsWith(`${home}/`) ? `~${name.slice(home.length)}` : name
-
-  return repo === undefined ? `${kind} ${short}` : `${kind} ${name} in ${repo.split('/').at(-1)}`
+  return repo === undefined ? `${kind} ${shortPath(name, home)}` : `${kind} ${name} in ${repo.split('/').at(-1)}`
 }
 
 export const register: Register = on => {
@@ -241,9 +270,13 @@ export const register: Register = on => {
       await update($, activityAtom, () => activity)
     }
 
+    const call = { tool: e.tool, input: { ...e }, byAgent: e.agentId !== undefined }
+    const before = await lookBefore($, call)
     const ran = await next(e)
-    const isFailed = ran.isError === true
-    await record($, { tool: e.tool, input: { ...e }, byAgent: e.agentId !== undefined, isFailed })
+
+    if (!wasRefused(ran)) {
+      await record($, call, before, ran.isError === true)
+    }
 
     return ran
     // The card must never cost a tool call. After one ran, next returns its result.
@@ -344,18 +377,33 @@ export const register: Register = on => {
           <Box flexDirection="column" marginTop={1}>
             <Text bold>Sent and deleted</Text>
             {shownDeeds.map(deed => (
-              <Text>
-                <Text dimColor>{timeOf(deed.at)} </Text>
-                <Text color={deed.isFailed ? 'error' : undefined}>{markOf(deed)}</Text> {deed.what}
-              </Text>
+              <Box flexDirection="row">
+                <Box width={7} flexShrink={0}>
+                  <Text dimColor>{timeOf(deed.at)}</Text>
+                </Box>
+                <Box width={10} flexShrink={0}>
+                  <Text color={deed.mark === 'Deleted' ? 'error' : undefined}>{deed.mark}</Text>
+                </Box>
+                <Box flexDirection="column" flexShrink={1}>
+                  <Text>
+                    {deed.what}
+                    <Text dimColor>{notesOf(deed)}</Text>
+                  </Text>
+                  {deed.names.length > 0 && (
+                    <Text dimColor wrap={isLong ? 'wrap' : 'truncate-end'}>
+                      {deed.names.join(', ')}
+                    </Text>
+                  )}
+                </Box>
+              </Box>
             ))}
-            {deeds.length > SHORT_LIST && (
+            {(deeds.length > SHORT_LIST || deeds.some(({ names }) => names.length > 0)) && (
               <Button
                 key="all-deeds"
                 hotkey="a"
                 plain
                 dimColor
-                label={isLong ? 'newest only' : `all ${deeds.length}`}
+                label={isLong ? 'short list' : `show all ${deeds.length}, with every name`}
                 onPress={() => update($, ledgerAtom, ledger => ({ ...ledger, isLong: !ledger.isLong }))}
               />
             )}

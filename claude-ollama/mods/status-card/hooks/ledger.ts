@@ -1,27 +1,29 @@
 import type { Deed, Made } from '../types'
 
 type Rule = { pattern: RegExp; mark: string; name?: string }
-type Act = Pick<Deed, 'mark' | 'what'>
+type Act = Pick<Deed, 'mark' | 'what' | 'names'>
+
+const TRASHED = 'To Trash'
 
 // Each pattern reads one command from its first word; group 1 is its arguments.
 // A mark says what the command does. It never says that it cannot be undone.
 const RULES: readonly Rule[] = [
-  { pattern: /^git push\b(?=.*\s(?:--delete|-d)\b)(.*)$/, mark: 'DELETED', name: 'remote branch' },
-  { pattern: /^git push\b(.*)$/, mark: 'PUSHED' },
-  { pattern: /^git branch\b(?=.*\s(?:-[dD]|--delete)\b)(.*)$/, mark: 'DELETED', name: 'branch' },
-  { pattern: /^git worktree remove\b(.*)$/, mark: 'DELETED', name: 'worktree' },
-  { pattern: /^gh pr merge\s*(\d*)/, mark: 'MERGED', name: 'PR' },
-  { pattern: /^gh pr create\b/, mark: 'OPENED', name: 'PR' },
-  { pattern: /^gh issue create\b/, mark: 'OPENED', name: 'issue' },
-  { pattern: /^gh (?:pr|issue) (?:comment|review)\s+(\d*)/, mark: 'SENT', name: 'comment' },
-  { pattern: /^gh release create\s+(\S*)/, mark: 'RELEASED' },
-  { pattern: /^(?:npm|pnpm|yarn|cargo) publish\b/, mark: 'PUBLISHED', name: 'package' },
-  { pattern: /^(?:kubectl apply|helm (?:upgrade|install)|terraform apply)\b(.*)$/, mark: 'DEPLOYED' },
-  { pattern: /^(?:kubectl delete|terraform destroy)\b(.*)$/, mark: 'DELETED' },
-  { pattern: /^orb(?:ctl)? delete\b(.*)$/, mark: 'DELETED', name: 'VM' },
-  { pattern: /^docker (?:\w+ )?(?:rm|rmi|prune)\b(.*)$/, mark: 'DELETED', name: 'docker' },
-  { pattern: /^(?:rm|rmdir|unlink)\s(.*)$/, mark: 'DELETED' },
-  { pattern: /^trash\s(.*)$/, mark: 'TRASHED' },
+  { pattern: /^git push\b(?=.*\s(?:--delete|-d)\b)(.*)$/, mark: 'Deleted', name: 'remote branch' },
+  { pattern: /^git push\b(.*)$/, mark: 'Pushed' },
+  { pattern: /^git branch\b(?=.*\s(?:-[dD]|--delete)\b)(.*)$/, mark: 'Deleted', name: 'branch' },
+  { pattern: /^git worktree remove\b(.*)$/, mark: 'Deleted', name: 'worktree' },
+  { pattern: /^gh pr merge\s*(\d*)/, mark: 'Merged', name: 'PR' },
+  { pattern: /^gh pr create\b/, mark: 'Opened', name: 'PR' },
+  { pattern: /^gh issue create\b/, mark: 'Opened', name: 'issue' },
+  { pattern: /^gh (?:pr|issue) (?:comment|review)\s+(\d*)/, mark: 'Sent', name: 'comment' },
+  { pattern: /^gh release create\s+(\S*)/, mark: 'Released' },
+  { pattern: /^(?:npm|pnpm|yarn|cargo) publish\b/, mark: 'Published', name: 'package' },
+  { pattern: /^(?:kubectl apply|helm (?:upgrade|install)|terraform apply)\b(.*)$/, mark: 'Deployed' },
+  { pattern: /^(?:kubectl delete|terraform destroy)\b(.*)$/, mark: 'Deleted' },
+  { pattern: /^orb(?:ctl)? delete\b(.*)$/, mark: 'Deleted', name: 'VM' },
+  { pattern: /^docker (?:\w+ )?(?:rm|rmi|prune)\b(.*)$/, mark: 'Deleted', name: 'docker item' },
+  { pattern: /^(?:rm|rmdir|unlink)\s(.*)$/, mark: 'Deleted' },
+  { pattern: /^trash\s(.*)$/, mark: TRASHED },
 ]
 const PREVIEW = /\s(?:--dry-run(?:=\w+)?|--help)\b/
 const SHELL = /(?:^|[\s/])(?:ssh|bash|sh|zsh)\b/
@@ -31,10 +33,12 @@ const QUOTED = /'[^']*'|"[^"]*"/g
 // What may stand before the command itself.
 const LEAD =
   /^(?:(?:then|do|else|sudo|command|env|exec|time|nohup|!|\w+=\S*)\s+|[({]\s*|\/(?:usr\/)?bin\/)+/
+// Words of the shell itself. An alias still works after these, unlike after sudo.
+const SHELL_LEAD = /^(?:(?:then|do|else|time|!|\w+=\S*)\s+|[({]\s*)+/
 // The text a shell gets as an argument: ssh host '...' or bash -c '...'.
 const INNER = /^(?:ssh\b|(?:bash|sh|zsh)\s+-\w*c\b)[^'"]*(?:'([^']*)'|"([^"]*)")/
 
-type Part = { text: string; isRemote: boolean }
+type Part = { text: string; isRemote: boolean; hasAliases: boolean }
 
 function heredocWord(line: string): string | null {
   return /<<-?\s*['"]?(\w+)/.exec(line)?.[1] ?? null
@@ -59,7 +63,7 @@ function withoutData(command: string): string {
 }
 
 // What stands between quotes is one word. Its separators split nothing.
-function split(command: string): string[] {
+function split(command: string): Omit<Part, 'isRemote'>[] {
   const parts = ['']
   let quote = ''
 
@@ -78,25 +82,31 @@ function split(command: string): string[] {
     parts[parts.length - 1] += character
   }
 
-  return parts.map(part => part.trim().replace(LEAD, '')).filter(part => part !== '')
+  return parts.flatMap(part => {
+    const text = part.trim().replace(LEAD, '')
+
+    return text === '' ? [] : [{ text, hasAliases: part.trim().replace(SHELL_LEAD, '') === text }]
+  })
 }
 
-function partsOf(command: string, isRemote = false): Part[] {
+function partsOf(command: string, isRemote = false, isInner = false): Part[] {
   let remoteUntil: string | null = null
 
-  return split(withoutData(command).replace(JOINED_STREAMS, '')).flatMap((text): Part[] => {
+  return split(withoutData(command).replace(JOINED_STREAMS, '')).flatMap(({ text, hasAliases }): Part[] => {
     if (text === remoteUntil) {
       remoteUntil = null
     }
 
     const isSsh = /^ssh\b/.test(text)
-    const part = { text, isRemote: isRemote || remoteUntil !== null }
+    const isElsewhere = isRemote || remoteUntil !== null
+    // Only the shell of the session knows the aliases of the person.
+    const part = { text, isRemote: isElsewhere, hasAliases: hasAliases && !isInner && !isElsewhere }
     const [, single, double] = INNER.exec(text) ?? []
     const inner = single ?? double
     // The lines after `ssh host <<END` run on the other machine.
     remoteUntil = isSsh ? heredocWord(text) : remoteUntil
 
-    return inner === undefined ? [part] : [part, ...partsOf(inner, part.isRemote || isSsh)]
+    return inner === undefined ? [part] : [part, ...partsOf(inner, isElsewhere || isSsh, true)]
   })
 }
 
@@ -111,7 +121,8 @@ function withoutFolder(text: string): string {
   return text.replace(/^git(?:\s+-[Cc]\s+\S+)+/, 'git')
 }
 
-export type Place = { cwd: string; home: string }
+// `isRmTrash`: here rm is an alias for a trash command.
+export type Place = { cwd: string; home: string; isRmTrash?: boolean }
 
 // Null for a name only the shell knows, such as $FILE or *.log.
 function absolute(path: string, { cwd, home }: Place): string | null {
@@ -154,13 +165,69 @@ function isTidying(mark: string, targets: string[], place: Place, made: Made[]):
     const path = absolute(target, place)
     const isMade = made.some(({ kind, name }) => kind !== 'branch' && isInside(path ?? '', name))
 
-    return TEMP.test(path ?? target) || isMade || (path === null && mark === 'TRASHED')
+    return TEMP.test(path ?? target) || isMade || (path === null && mark === TRASHED)
   }
 
   return targets.every(isOwn)
 }
 
-function actOf({ text, isRemote }: Part, place: Place, made: Made[]): Act | null {
+export function shortPath(path: string, home: string): string {
+  return home !== '' && path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path
+}
+
+function folderOf(path: string): string {
+  return path.slice(0, Math.max(path.lastIndexOf('/'), 0))
+}
+
+// One thing is named. More are counted, and their names stand apart.
+function filesIn(targets: string[], place: Place, isRemote: boolean): Omit<Act, 'mark'> {
+  const paths = targets.map(target =>
+    isRemote ? target : shortPath(absolute(target, place) ?? target, place.home),
+  )
+  const [first = ''] = paths
+  const folders = new Set(paths.map(folderOf))
+
+  if (paths.length < 2) {
+    return { what: first, names: [] }
+  }
+
+  if (folders.size > 1) {
+    return { what: `${paths.length} items from ${folders.size} folders`, names: paths }
+  }
+
+  const folder = folderOf(first)
+  const from = folder === '' ? '' : ` from ${folder}`
+  const names = paths.map(path => path.split('/').at(-1) ?? path)
+
+  return { what: `${paths.length} items${from}`, names }
+}
+
+function pushIn([remote = 'origin', ...refs]: string[], project: string): Omit<Act, 'mark'> {
+  const branches = refs.map(ref => ref.replace(/^\+/, '').split(':').at(-1)).filter(ref => ref !== 'HEAD')
+  const to = branches.length > 0 && `to ${branches.join(', ')}`
+  const what = [project, to, remote !== 'origin' && `on ${remote}`].filter(Boolean).join(' ')
+
+  return { what, names: [] }
+}
+
+const FEW = 2
+
+function thingsIn(name: string | undefined, targets: string[]): Omit<Act, 'mark'> {
+  if (name === undefined || targets.length <= FEW) {
+    return { what: [name, targets.join(', ')].filter(Boolean).join(' '), names: [] }
+  }
+
+  return { what: `${targets.length} ${name}${name.endsWith('ch') ? 'es' : 's'}`, names: targets }
+}
+
+const REFUSED = /^(?:PreToolUse:|The user doesn't want to proceed|Permission (?:to use|for this command) )/
+
+// A refused call never ran. One that ran and failed starts with its exit code.
+export function wasRefused(ran: { deny?: string; isError?: boolean; text?: string }): boolean {
+  return ran.deny !== undefined || (ran.isError === true && REFUSED.test(ran.text ?? ''))
+}
+
+function actOf({ text, isRemote, hasAliases }: Part, place: Place, made: Made[]): Act | null {
   const command = withoutFolder(text)
   const rule = RULES.find(({ pattern }) => pattern.test(command))
 
@@ -170,14 +237,30 @@ function actOf({ text, isRemote }: Part, place: Place, made: Made[]): Act | null
 
   const targets = argumentsOf(rule.pattern.exec(command)?.[1] ?? '')
 
-  if (/^(?:rm|rmdir|unlink|trash)\b/.test(command) && isTidying(rule.mark, targets, place, made)) {
+  const isFiles = /^(?:rm|rmdir|unlink|trash)\b/.test(command)
+  const isTrashed = hasAliases && place.isRmTrash === true && /^rm\b/.test(command)
+  const mark = isTrashed ? TRASHED : rule.mark
+
+  if (isFiles && isTidying(mark, targets, place, made)) {
     return null
   }
 
-  const project = rule.mark === 'PUSHED' ? (repoOf(text, place)?.split('/').at(-1) ?? '') : ''
-  const what = [rule.name, project, ...targets, isRemote ? '(remote)' : '']
+  const describe = () => {
+    if (isFiles) {
+      return filesIn(targets, place, isRemote)
+    }
 
-  return { mark: rule.mark, what: what.filter(Boolean).join(' ') }
+    if (mark === 'Pushed') {
+      return pushIn(targets, repoOf(text, place)?.split('/').at(-1) ?? '')
+    }
+
+    // The first word after `git push --delete` is the remote.
+    return thingsIn(rule.name, rule.name === 'remote branch' ? targets.slice(1) : targets)
+  }
+
+  const { what, names } = describe()
+
+  return { mark, what: isRemote ? `${what} on another machine` : what, names }
 }
 
 // Follows cd, so that a relative name is found where the command found it.
@@ -203,11 +286,11 @@ export function actsIn(
   made: Made[] = [],
 ): Act[] {
   if (tool === 'SendMessage') {
-    return [{ mark: 'SENT', what: `message to ${String(input.to)}` }]
+    return [{ mark: 'Sent', what: `message to ${String(input.to)}`, names: [] }]
   }
 
   if (/^mcp__.*(?:send|post)/i.test(tool)) {
-    return [{ mark: 'SENT', what: tool.split('__').slice(1).join(' ') }]
+    return [{ mark: 'Sent', what: tool.split('__').slice(1).join(' '), names: [] }]
   }
 
   return tool === 'Bash' && typeof input.command === 'string'

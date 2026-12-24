@@ -1,31 +1,32 @@
 import { expect, test } from 'claude-code/testing'
 
-import { actsIn, madeIn, merge } from '../hooks/ledger'
+import { actsIn, madeIn, merge, wasRefused } from '../hooks/ledger'
 import type { Made } from '../types'
 
 const PLACE = { cwd: '/u/me/app', home: '/u/me' }
 const marks = (command: string, all: Made[] = []) =>
   actsIn('Bash', { command }, PLACE, all).map(({ mark, what }) => `${mark} ${what}`.trim())
+const trashing = (command: string) => actsIn('Bash', { command }, { ...PLACE, isRmTrash: true })
 const made = (command: string) =>
   madeIn('Bash', { command }, PLACE).map(({ kind, name }) => `${kind} ${name}`)
 
 test('an act is named by its command, also behind cd, ssh and git -C', () => {
-  expect(marks('cd x && git push -u origin main 2>&1 | tail -3')).toEqual(['PUSHED x origin main'])
-  expect(marks('git -C /x push origin --delete old')).toEqual(['DELETED remote branch origin old'])
-  expect(marks('gh pr merge 7 --rebase')).toEqual(['MERGED PR 7'])
-  expect(marks('gh pr comment 7 --body "all good"')).toEqual(['SENT comment 7'])
-  expect(marks('A=1 sudo /bin/rm -r build; trash old.txt')).toEqual(['DELETED build', 'TRASHED old.txt'])
-  expect(marks("ssh box 'orb delete vm-1; ls'")).toEqual(['DELETED VM vm-1 (remote)'])
-  expect(marks('ssh box "rm /srv/a"')).toEqual(['DELETED /srv/a (remote)'])
-  expect(marks('git branch -D a b')).toEqual(['DELETED branch a b'])
-  expect(marks('for f in a b; do rm old.txt; done')).toEqual(['DELETED old.txt'])
-  expect(actsIn('SendMessage', { to: 'worker' }, PLACE)).toEqual([{ mark: 'SENT', what: 'message to worker' }])
+  expect(marks('cd x && git push -u origin main 2>&1 | tail -3')).toEqual(['Pushed x to main'])
+  expect(marks('git -C /x push origin --delete old')).toEqual(['Deleted remote branch old'])
+  expect(marks('gh pr merge 7 --rebase')).toEqual(['Merged PR 7'])
+  expect(marks('gh pr comment 7 --body "all good"')).toEqual(['Sent comment 7'])
+  expect(marks('A=1 sudo /bin/rm -r build; trash old.txt')).toEqual(['Deleted ~/app/build', 'To Trash ~/app/old.txt'])
+  expect(marks("ssh box 'orb delete vm-1; ls'")).toEqual(['Deleted VM vm-1 on another machine'])
+  expect(marks('ssh box "rm /srv/a"')).toEqual(['Deleted /srv/a on another machine'])
+  expect(marks('git branch -D a b')).toEqual(['Deleted branch a, b'])
+  expect(marks('for f in a b; do rm old.txt; done')).toEqual(['Deleted ~/app/old.txt'])
+  expect(actsIn('SendMessage', { to: 'worker' }, PLACE)).toEqual([{ mark: 'Sent', what: 'message to worker', names: [] }])
 })
 
 test('a heredoc for a remote shell is remote to its end, and no further', () => {
   const command = "ssh box 'bash -s' <<'EOF'\nrm /srv/big.zst\nEOF\ngit push"
 
-  expect(marks(command)).toEqual(['DELETED /srv/big.zst (remote)', 'PUSHED app'])
+  expect(marks(command)).toEqual(['Deleted /srv/big.zst on another machine', 'Pushed app'])
 })
 
 test('words that only look like an act are left out', () => {
@@ -63,7 +64,48 @@ test('tidying up is no news', () => {
 
   expect(marks('cd /tmp/work && rm a.log; trash /tmp/$X')).toEqual([])
   expect(marks('trash "$F"')).toEqual([])
-  expect(marks('rm "$F"')).toEqual(['DELETED $F'])
+  expect(marks('rm "$F"')).toEqual(['Deleted $F'])
   expect(marks('rm ~/spare/a', spare)).toEqual([])
-  expect(marks('rm ~/spare/a ~/other', spare)).toEqual(['DELETED ~/spare/a ~/other'])
+  expect(marks('rm ~/spare/a ~/other', spare)).toEqual(['Deleted 2 items from 2 folders'])
+})
+
+test('a push reads as a sentence', () => {
+  expect(marks('git push -q origin HEAD:fix/a')).toEqual(['Pushed app to fix/a'])
+  expect(marks('git push --force-with-lease origin +a b')).toEqual(['Pushed app to a, b'])
+  expect(marks('git push upstream main')).toEqual(['Pushed app to main on upstream'])
+  expect(marks('git push origin HEAD')).toEqual(['Pushed app'])
+})
+
+test('many things are counted, and named apart', () => {
+  expect(actsIn('Bash', { command: 'cd ~/old && rm a.txt b.txt ./c' }, PLACE)).toEqual([
+    { mark: 'Deleted', what: '3 items from ~/old', names: ['a.txt', 'b.txt', 'c'] },
+  ])
+  expect(actsIn('Bash', { command: 'rm ~/x/a /srv/b *.log' }, PLACE)).toEqual([
+    { mark: 'Deleted', what: '3 items from 3 folders', names: ['~/x/a', '/srv/b', '*.log'] },
+  ])
+  expect(actsIn('Bash', { command: 'git branch -D a b c d' }, PLACE)).toEqual([
+    { mark: 'Deleted', what: '4 branches', names: ['a', 'b', 'c', 'd'] },
+  ])
+})
+
+test('rm goes to the trash only where the alias works', () => {
+  const marksOf = (command: string) => trashing(command).map(({ mark }) => mark)
+
+  expect(marksOf('cd x && rm a')).toEqual(['To Trash'])
+  expect(marksOf('if true; then rm a; fi')).toEqual(['To Trash'])
+  expect(marksOf('/bin/rm a; sudo rm b; command rm c')).toEqual(['Deleted', 'Deleted', 'Deleted'])
+  expect(marksOf("bash -c 'rm a'; ssh box 'rm b'")).toEqual(['Deleted', 'Deleted'])
+  expect(marksOf('rmdir a')).toEqual(['Deleted'])
+})
+
+test('a refused command did nothing; a failed one may have', () => {
+  const failed = (text: string) => wasRefused({ isError: true, text })
+
+  expect(failed('PreToolUse:Bash hook error: blocked')).toBe(true)
+  expect(failed("The user doesn't want to proceed with this tool use.")).toBe(true)
+  expect(failed('Permission for this command was denied by a built-in check')).toBe(true)
+  expect(failed('Exit code 1\nrm: a: Permission denied')).toBe(false)
+  expect(failed('Exit code 1\nPreToolUse:Bash hook error: in a log')).toBe(false)
+  expect(wasRefused({ deny: 'no' })).toBe(true)
+  expect(wasRefused({ text: 'PreToolUse:Bash hook error: read from a file' })).toBe(false)
 })

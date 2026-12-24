@@ -10,7 +10,6 @@ into `~/.claude-ollama`, separate from your default `~/.claude`, with its own st
 - Three [mods](mods/README.md): `quick-messages`, `status-card` and `maomao`, the cat.
   Remove one with `claude plugin uninstall maomao@kesi` in this profile.
 - A full, shareable `CLAUDE.md` with the working rules.
-- The `/resume-session` command, which runs `kit:resume-session`.
 - A status line with the model, context, cost, time and git branch.
 - The `claude-ollama` launcher.
 - An example hook, [image-guard](hooks/image-guard/README.md), for models that cannot read

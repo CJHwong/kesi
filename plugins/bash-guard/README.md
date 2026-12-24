@@ -23,6 +23,9 @@ It reads the words the shell would run, so `grep 'rm -rf' notes.md` passes. It a
 looks inside `bash -c`, `ssh`, `docker exec`, `xargs` and `$(...)`. When it is not
 sure which folder a command works in, it refuses or asks.
 
+Plain `rm` always passes. Alias it to a trash command, such as `alias rm=trash`, and
+Claude can still delete files and folders, and you can get them back.
+
 A session without a screen (`claude -p`) cannot answer, so there a question is a refusal.
 
 ## Change it for one session

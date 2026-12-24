@@ -14,10 +14,12 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
-DENY_DELETE = "Recursive rm is blocked. Move the folder to the trash instead, for example with `trash`."
+# Many machines alias rm to a trash command, and a hook cannot see an alias.
+TRASH_ADVICE = "If rm is an alias for a trash command here, use plain rm without options. If not, use `trash`."
+DENY_DELETE = f"Recursive rm is blocked. {TRASH_ADVICE}"
 DENY_NO_VERIFY = "Skipping git hooks is blocked. Fix the hook failure instead."
-DENY_RM_PATH = "Calling rm by its path is blocked outside temp folders: it skips the trash. Use plain rm, or a trash command."
-DENY_FIND = "find -delete is blocked outside temp folders: it skips the trash. Move the files to the trash instead, for example with `trash`."
+DENY_RM_PATH = f"Calling rm by its path is blocked outside temp folders: it skips the trash. {TRASH_ADVICE}"
+DENY_FIND = f"find -delete is blocked outside temp folders: it skips the trash. {TRASH_ADVICE}"
 ASK_FORCE_PUSH = "This force push can drop commits on the remote."
 ASK_RESET = "git reset --hard drops uncommitted changes."
 # More names than this would push the answers off the screen.

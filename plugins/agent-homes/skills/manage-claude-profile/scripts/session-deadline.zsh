@@ -1,5 +1,6 @@
 # A borrowed credential must not renew here: that logs out its owner. Stop the
-# tool 15 minutes before the expiry, ahead of the tool's own early renewal.
+# tool 8 minutes before the expiry: both tools renew 5 minutes before it, and
+# the other 3 minutes are the safety gap.
 # If claude or codex is a shell function, it must put ${deadline_launcher[@]}
 # before the binary, unquoted: a quoted unset array is an empty command name.
 _run_until_deadline() {
@@ -9,10 +10,10 @@ _run_until_deadline() {
     "$@"
     return
   fi
-  local deadline=$(( expiry - 15 * 60 ))
+  local deadline=$(( expiry - 8 * 60 ))
   zmodload zsh/datetime
   if (( EPOCHSECONDS >= deadline )); then
-    print -u2 "$1: the credential expires at $(strftime '%m-%d %H:%M' $expiry), inside the 15-minute buffer. Not launching."
+    print -u2 "$1: the credential expires at $(strftime '%m-%d %H:%M' $expiry), inside the 8-minute buffer. Not launching."
     return 1
   fi
   local -a deadline_launcher=("${XDG_BIN_HOME:-$HOME/.local/bin}/run-until-deadline" "$deadline")

@@ -35,7 +35,8 @@ run a model that cannot read images. Most current models can, so you rarely need
            "hooks": [
              {
                "type": "command",
-               "command": "~/.claude-ollama/hooks/image-guard/image-guard.sh"
+               "command": "~/.claude-ollama/hooks/image-guard/image-guard.sh",
+               "statusMessage": "image-guard: check the file type"
              }
            ]
          }

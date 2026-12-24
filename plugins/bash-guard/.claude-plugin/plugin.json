@@ -1,7 +1,7 @@
 {
   "name": "bash-guard",
   "description": "Hook: refuses or asks before a shell command that destroys work or skips git hooks.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": {
     "name": "Hoss",
     "email": "906057+CJHwong@users.noreply.github.com"

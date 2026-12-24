@@ -196,7 +196,7 @@ is yes in auth mode and no in config mode. With yes, the last line becomes:
   CODEX_HOME="$HOME/.codex-work" _run_until_deadline "$expiry" codex "$@"
 ```
 
-The session then ends 15 minutes before the expiry. Codex 0.179.0 renews 5
+The session then ends 8 minutes before the expiry. Codex 0.180.0 renews 5
 minutes before it. The section on `run-until-deadline` in the
 `manage-claude-profile` skill gives the behaviour and the limits.
 

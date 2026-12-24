@@ -303,7 +303,7 @@ class AskTest(unittest.TestCase):
         local = lambda epoch: time.strftime("%H:%M", time.localtime(epoch))
         line = (
             f"Credential expires at {local(expiry)}. "
-            f"End this session by {local(expiry - 15 * 60)}, "
+            f"End this session by {local(expiry - 8 * 60)}, "
             "or a renewal here can log out the owner's copy."
         )
         self.assertIn(line, text)

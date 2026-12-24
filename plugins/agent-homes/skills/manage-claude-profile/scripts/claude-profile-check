@@ -113,7 +113,7 @@ def read_settings_token(home):
 
 # Shared with codex-profile-check. Keep both copies the same.
 COLUMN_WIDTHS = (20, 9, 12, 8, 12)
-RENEWAL_BUFFER_SECONDS = 15 * 60
+RENEWAL_BUFFER_SECONDS = 8 * 60
 
 
 def local_time(epoch_seconds, pattern="%m-%d %H:%M"):

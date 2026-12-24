@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(HERE, "run-until-deadline")
 HELPER = os.path.join(HERE, "session-deadline.zsh")
 CODEX_SCRIPTS = os.path.join(HERE, "..", "..", "manage-codex-profile", "scripts")
-BUFFER_SECONDS = 15 * 60
+BUFFER_SECONDS = 8 * 60
 
 FAKE_TOOL = """#!/usr/bin/env python3
 import os, signal, sys, tty
@@ -101,9 +101,13 @@ class HelperTest(ZshCase):
         self.assertEqual(self.run_helper(int(time.time()) + 9000, "sh -c 'exit 7'").returncode, 7)
 
     def test_refuses_inside_the_buffer(self):
-        result = self.run_helper(int(time.time()) + 600, "echo started")
+        result = self.run_helper(int(time.time()) + BUFFER_SECONDS - 5, "echo started")
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertIn("Not launching", result.stderr)
+
+    def test_launches_just_outside_the_buffer(self):
+        result = self.run_helper(int(time.time()) + BUFFER_SECONDS + 60, "echo started")
+        self.assertEqual((result.returncode, result.stdout), (0, "started\n"))
 
     def test_unknown_expiry_warns_and_launches(self):
         result = self.run_helper("", "echo started")

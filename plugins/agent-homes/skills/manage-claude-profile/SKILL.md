@@ -367,10 +367,10 @@ output lines up:
 token lives at most about 8 hours. A check at launch cannot stop a renewal that
 happens later inside the session. For a credential carried from another
 machine, a renewal rotates the refresh token and logs out the owner. So the
-prompt gives the expiry and a deadline (the expiry minus 15 minutes):
+prompt gives the expiry and a deadline (the expiry minus 8 minutes):
 
 ```
-Credential expires at 11:43. End this session by 11:28, or a renewal here can log out the owner's copy.
+Credential expires at 11:43. End this session by 11:35, or a renewal here can log out the owner's copy.
 Continue? [y/N]
 ```
 
@@ -434,12 +434,13 @@ profiles both use it. It has two parts:
   sends it SIGTERM at the deadline. The setup scripts copy it to
   `${XDG_BIN_HOME:-~/.local/bin}`.
 - `_run_until_deadline`, from `scripts/session-deadline.zsh`, sets the deadline to
-  the expiry minus 15 minutes. The setup scripts add it to `~/.zshrc.local` as
+  the expiry minus 8 minutes. Both tools renew 5 minutes before the expiry, so
+  the stop comes 3 minutes before a renewal. The setup scripts add it to `~/.zshrc.local` as
   one managed block that every launch function shares.
 
 What the user sees:
 
-- Inside the last 15 minutes, a launch is refused, also with `--yes`.
+- Inside the last 8 minutes, a launch is refused, also with `--yes`.
 - At the deadline, the session ends and a line says why. After Ctrl-Z and `fg`,
   the session still ends, but that line does not appear.
 - A task that runs at the deadline is cut off. No warning comes first.
@@ -540,7 +541,7 @@ one makes the other invalid.
 **Known risk.** A session that runs for the same profile can renew its token
 later. That renewal can overwrite the fresh file, and it rotates the refresh
 token on the owner machine. End the session before you pull. For Claude, end it
-before the access token expires, about 15 minutes ahead.
+before the access token expires, about 8 minutes ahead.
 
 **Install.** Copy the script to a fixed place, such as `~/.local/bin`. Copy
 `claude-profile-refresh`, `claude-profile-check` and `claude-keychain-to-file`
@@ -692,7 +693,7 @@ Two setups are safe:
   past the expiry gets a 401 and stops. Nothing rotates. The banner reads "API
   Usage Billing".
 - Let Claude Code own the credential, and end every session before the expiry.
-  `claude-profile-check --ask` prints the expiry and a deadline 15 minutes
+  `claude-profile-check --ask` prints the expiry and a deadline 8 minutes
   before it on every launch. Sessions started some other way, such as a resume
   from another tool, show no deadline. `run-until-deadline` ends the session for
   you, for launches through a function that uses it.

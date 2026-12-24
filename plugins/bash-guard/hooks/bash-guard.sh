@@ -4,7 +4,8 @@
 # rm must be a whole word: every payload holds "permission_mode". In JSON a new line or
 # a tab before rm is the two characters \n or \t.
 # To change it for one session: BASH_GUARD=off claude, or BASH_GUARD=ask claude (a refusal
-# becomes a question). A value typed inside a command does not reach this script.
+# becomes a question, but not in Codex, which has no questions). A value typed
+# inside a command does not reach this script.
 [ "${BASH_GUARD-}" = off ] && exit 0
 IFS= read -r -d '' payload
 case $payload in

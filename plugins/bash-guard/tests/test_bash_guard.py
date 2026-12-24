@@ -1,4 +1,4 @@
-"""Runs each case through the guard the way Claude Code does. Nothing here executes a case."""
+"""Runs each case through the guard the way Claude Code and Codex do. Nothing here executes a case."""
 
 
 import json
@@ -207,6 +207,31 @@ DELETE_CASES = {
     ],
     "ask": ["ssh server 'find notes -delete; git push --force'"],
 }
+# Codex runs the command after an "ask", and it does not load a trash alias for rm.
+CODEX_CASES = {
+    "deny": [
+        "git push --force",
+        "git clean -fd",
+        "rm notes.txt",
+        "rm -f notes.txt",
+        "ls | xargs rm",
+        "sudo rm notes.txt",
+        "docker exec web rm /Users/example/notes.txt",
+        "/bin/rm notes.txt",
+        "rm -rf build",
+        "git commit --no-verify -m x",
+    ],
+    "pass": [
+        "rm /tmp/a.txt",
+        "rm -f sub/__pycache__/a.pyc",
+        "ssh server rm notes.txt",
+        "docker exec web rm /app/notes.txt",
+        "git rm notes.txt",
+        "trash notes.txt",
+        "git push --force-with-lease",
+        "echo rm notes.txt",
+    ],
+}
 CLEAN, NAMED, UNKNOWN = "pass", "ask, names notes.txt", "ask"
 # In a folder that holds the repositories clean/ and dirty/ (notes.txt has a change).
 RESET_CASES = {
@@ -243,10 +268,13 @@ def make_repository(folder):
         subprocess.run(["git", *arguments], cwd=folder, check=True)
 
 
-def answer_of(command, switch="", cwd=None):
+def answer_of(command, switch="", cwd=None, codex=False):
     """The decision and its reason."""
     payload = {"cwd": cwd, "permission_mode": "default", "tool_name": "Bash", "tool_input": {"command": command}}
     environment = {**os.environ, "BASH_GUARD": switch}
+    environment.pop("PLUGIN_ROOT", None)
+    if codex:
+        environment["PLUGIN_ROOT"] = str(GUARD.parent.parent)
     result = subprocess.run(
         [GUARD], input=json.dumps(payload), env=environment, capture_output=True, text=True, check=False
     )
@@ -279,6 +307,32 @@ class BashGuardTest(unittest.TestCase):
             for expected, commands in DELETE_CASES.items():
                 for command in commands:
                     self.check(command, expected, cwd=folder)
+
+    def test_codex_never_gets_a_question(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
+            Path(folder, "sub").mkdir()
+            for expected, commands in CODEX_CASES.items():
+                for command in commands:
+                    self.check(command, expected, cwd=folder, codex=True)
+                    self.check(command, expected, cwd=folder, codex=True, switch="ask")
+                    self.check(command, "pass", cwd=folder, codex=True, switch="off")
+
+    def test_codex_says_what_to_do_instead(self):
+        self.assertIn("Ask the user to run it.", answer_of("git push --force", codex=True)[1])
+        for command in ("rm notes.txt", "rm -rf build", "find . -delete"):
+            reason = answer_of(command, codex=True)[1]
+            self.assertIn("`trash`", reason)
+            self.assertNotIn("plain rm", reason)
+
+    def test_codex_refuses_a_reset_only_when_it_loses_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_repository(Path(root, "clean"))
+            make_repository(Path(root, "dirty"))
+            Path(root, "dirty", "notes.txt").write_text("unsaved")
+            self.check("cd clean && git reset --hard", "pass", cwd=root, codex=True)
+            decision, reason = answer_of("cd dirty && git reset --hard", cwd=root, codex=True)
+            self.assertEqual(decision, "deny")
+            self.assertTrue(reason.endswith("1 file: notes.txt. Ask the user to run it."), reason)
 
     def test_reset_asks_only_when_it_loses_changes(self):
         with tempfile.TemporaryDirectory() as root:

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse hook for Bash: refuse or ask before a command that destroys work or skips a check.
 
+It serves Claude Code and Codex.
+
 It reads the words the shell would run, so text inside a commit message or a search
 pattern does not count. When it cannot read a command, it falls back to a plain text
 search, which refuses too much rather than too little.
@@ -14,11 +16,16 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
+# Only Codex sets this name for a plugin hook. Codex differs in two ways: it runs the
+# command after an "ask", and it does not load aliases, so plain rm deletes for real.
+IN_CODEX = "PLUGIN_ROOT" in os.environ
 # Many machines alias rm to a trash command, and a hook cannot see an alias.
-TRASH_ADVICE = "If rm is an alias for a trash command here, use plain rm without options. If not, use `trash`."
+ALIAS_ADVICE = "If rm is an alias for a trash command here, use plain rm without options. If not, use `trash`."
+TRASH_ADVICE = "Use a trash command, such as `trash`." if IN_CODEX else ALIAS_ADVICE
 DENY_DELETE = f"Recursive rm is blocked. {TRASH_ADVICE}"
 DENY_NO_VERIFY = "Skipping git hooks is blocked. Fix the hook failure instead."
-DENY_RM_PATH = f"Calling rm by its path is blocked outside temp folders: it skips the trash. {TRASH_ADVICE}"
+RM_NAME = "rm" if IN_CODEX else "Calling rm by its path"
+DENY_RM_PATH = f"{RM_NAME} is blocked outside temp folders: it skips the trash. {TRASH_ADVICE}"
 DENY_FIND = f"find -delete is blocked outside temp folders: it skips the trash. {TRASH_ADVICE}"
 ASK_FORCE_PUSH = "This force push can drop commits on the remote."
 ASK_RESET = "git reset --hard drops uncommitted changes."
@@ -383,7 +390,8 @@ def check_command(words, scene=None):
         texts = arguments[:1] if program == "trap" else [" ".join(arguments), *arguments]
         return strongest(check_script(text, inner.copy()) for text in texts)
     if program == "rm":
-        return check_rm(arguments) or (check_rm_path(arguments, scene) if "/" in words[0] else None)
+        skips_trash = IN_CODEX or "/" in words[0]
+        return check_rm(arguments) or (check_rm_path(arguments, scene) if skips_trash else None)
     if program == "find":
         return check_find(arguments, scene)
     if program == "git":
@@ -530,7 +538,9 @@ def main():
         verdict = refine_reset(command, payload["cwd"])
     if verdict:
         decision, reason = verdict
-        if os.environ.get("BASH_GUARD") == "ask":
+        if IN_CODEX and decision == "ask":
+            decision, reason = "deny", f"{reason.rstrip('.')}. Ask the user to run it."
+        elif os.environ.get("BASH_GUARD") == "ask" and not IN_CODEX:
             decision = "ask"
         output = {"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason}
         print(json.dumps({"hookSpecificOutput": output}))

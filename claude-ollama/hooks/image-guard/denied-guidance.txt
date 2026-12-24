@@ -1,0 +1,5 @@
+Report the file path to the user and say what you needed from it, or skip the image and continue.
+
+Do not try to read the bytes through Bash (cat, base64, xxd, strings). That returns encoded data, not vision, and burns context for nothing.
+
+If the task genuinely needs the image contents, say so and let the user decide, rather than guessing at what the image shows.

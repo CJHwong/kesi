@@ -13,6 +13,8 @@ into `~/.claude-ollama`, separate from your default `~/.claude`, with its own st
 - The `/resume-session` command, which runs `kit:resume-session`.
 - A status line with the model, context, cost, time and git branch.
 - The `claude-ollama` launcher.
+- An example hook, [image-guard](hooks/image-guard/README.md), for models that cannot read
+  images. It is off: `install.sh` does not install it.
 
 ## What is not included
 

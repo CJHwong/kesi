@@ -1,0 +1,42 @@
+# Which models may load images and PDFs directly into context.
+#
+# Any Claude model passes automatically. The test is "claude" appearing in the
+# model id, which covers first-party ids (claude-opus-5), Bedrock
+# (us.anthropic.claude-sonnet-4-5-...) and Vertex (claude-opus-4@20250514).
+#
+# List non-Claude models here to grant them the same permission. Anything that
+# is not Claude and not listed is denied, and the agent is told why and what to
+# do instead.
+#
+# Only simple lists and scalars live here so the reader stays dependency-free.
+# The denial text is in denied-guidance.txt next to this file.
+
+allow_models:
+  # Written the way the transcript reports it. A runtime whose banner adds a
+  # suffix, such as ":cloud", still records the bare id in message.model, and
+  # the match below is exact.
+  - deepseek-v4.1-flash
+# allow_models:
+#   - gpt-5.2
+#   - gemini-3-pro
+
+# File extensions that count as vision input.
+extensions:
+  - .png
+  - .jpg
+  - .jpeg
+  - .gif
+  - .webp
+  - .bmp
+  - .svg
+  - .heic
+  - .heif
+  - .avif
+  - .tif
+  - .tiff
+  - .pdf
+
+# What to do when the model cannot be read from the transcript.
+# allow: let the read through and warn on stderr. Avoids false blocks.
+# deny:  block it.
+on_unknown_model: allow

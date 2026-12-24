@@ -10,7 +10,7 @@ Machine and work settings live elsewhere.
 | `ssh/` | agent rules for `~/.ssh`, linked into `~`. Keys and `config` stay out of this repo. |
 | `snippets/` | optional zsh setup, one tool per folder |
 | `my-tools/` | tools I wrote, and the setup my other tools need |
-| `plugins/` | Claude Code and Codex skills |
+| `plugins/` | Claude Code and Codex skills, and one Claude Code hook |
 | `claude-ollama/` | my example Claude Code setup, run on Ollama models, with three mods |
 
 How the tools wrap and connect, from my Mac to a remote machine.
@@ -124,6 +124,9 @@ task needs them. Codex uses the same marketplace:
 `codex plugin marketplace add CJHwong/kesi`, then `codex plugin add <name>@kesi`.
 Installs take a change after a push and a new minor version. To test a change
 before that, add the clone itself as the marketplace: `claude plugin marketplace add .`.
+
+`bash-guard` is a hook, for Claude Code only. It refuses or asks before a shell
+command that destroys work or skips git hooks. See `plugins/bash-guard/README.md`.
 
 ## Ollama profile
 

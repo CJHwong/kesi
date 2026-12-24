@@ -112,6 +112,18 @@
       ]
     },
     {
+      "name": "bash-guard",
+      "description": "Hook: refuses or asks before a shell command that destroys work or skips git hooks.",
+      "source": "./plugins/bash-guard",
+      "version": "0.1.0",
+      "category": "development",
+      "tags": [
+        "hook",
+        "safety",
+        "git"
+      ]
+    },
+    {
       "name": "quick-messages",
       "description": "Mod: saved short messages above the prompt, sent with one key.",
       "source": "./claude-ollama/mods/quick-messages",

@@ -1,0 +1,16 @@
+{
+  "description": "Refuse or ask before a shell command that destroys work or skips git hooks.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/bash-guard.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

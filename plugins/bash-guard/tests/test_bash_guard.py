@@ -1,0 +1,296 @@
+"""Runs each case through the guard the way Claude Code does. Nothing here executes a case."""
+
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+GUARD = Path(__file__).parent.parent / "hooks" / "bash-guard.sh"
+
+CASES = {
+    "deny": [
+        "/bin/rm notes.txt",
+        "/bin/rm -f notes.txt",
+        "cd app && /usr/bin/rm notes.txt",
+        "sudo /bin/rm notes.txt",
+        "ls | xargs /bin/rm",
+        "find . -name x -exec /bin/rm {} +",
+        "bash -c '/bin/rm notes.txt'",
+        "find . -name '*.log' -delete",
+        "rm -rf build",
+        "rm -r build",
+        "rm -fr build",
+        "rm -Rf build",
+        "rm -f -r build",
+        "rm build -rf",
+        "rm --recursive build",
+        "/bin/rm -rf build",
+        "sudo rm -rf build",
+        "sudo -u root rm -fr build",
+        "cd app && rm -fr build",
+        "cd app\nrm -fr build",
+        "if true; then rm -fr build; fi",
+        "ls | xargs -0 rm -fr",
+        "find . -name x -exec rm -fr {} \\;",
+        "bash -c 'rm -fr build'",
+        "bash -lc 'cd app && rm -fr build'",
+        "ssh server 'rm -fr build'",
+        'eval "rm -fr build"',
+        'echo "$(rm -fr build)"',
+        "echo `rm -fr build`",
+        "bash <<'EOF'\nrm -fr build\nEOF",
+        "cat <<EOF\n$(rm -fr build)\nEOF",
+        "DEBUG=1 rm -fr build",
+        "docker exec web bash -c 'rm -fr build'",
+        "docker exec web rm -fr build",
+        "./with-lock.sh orb run -m vm bash -lc 'rm -fr build'",
+        "adb -s 1 shell 'rm -r /data/x'",
+        "ssh server rm -fr build",
+        "trap 'rm -rf $D' EXIT",
+        "orb -m vm bash -c 'cd app && rm -r build'",
+        "git rm -r docs",
+        "git commit --no-verify -m x",
+        "git commit -n -m x",
+        "git commit -anm x",
+        'git commit -m "fix it" -n',
+        "git -C app commit -n -m x",
+        "git push --no-verify",
+        "git -c core.hooksPath=/dev/null commit -m x",
+        "gt submit --no-verify",
+        "echo it's broken && rm -rf build",
+    ],
+    "ask": [
+        "git push --force",
+        "git push -f origin topic",
+        "git push -fu origin topic",
+        "git push origin +main",
+        "cd app && git push --force",
+        "git reset --hard HEAD~3",
+        "git clean -fdx",
+    ],
+    "pass": [
+        "ls -l /bin/rm",
+        "grep -n '/bin/rm x' notes.md",
+        "rm notes.txt",
+        "rm -f notes.txt",
+        "rm -- -r",
+        "ls -r",
+        "docker rm -f web",
+        "brew install git",
+        "ssh server 'grep \"rm -rf\" notes.txt'",
+        "git -c core.hooksPath=/dev/null status",
+        "docker run --rm -r 1 image",
+        "grep -rn 'rm -rf' scripts",
+        'rg -- "--no-verify" scripts',
+        'git commit -m "block rm -rf and --no-verify"',
+        'git commit -m "note"',
+        'git commit -am "never use -n"',
+        "git commit -m \"$(cat <<'EOF'\nblock rm -rf, it's \"bad\"\n\n--no-verify too\nEOF\n)\"",
+        "cat > notes.md <<'EOF'\nnever run rm -rf or git push --force\nEOF",
+        "ls # rm -rf build",
+        "git push -n origin topic",
+        "git push -u origin topic",
+        "git push --force-with-lease",
+        "git reset --soft HEAD~1",
+        "git clean -nfd",
+        "git log --oneline -n 5",
+        "find . -name '*.log'",
+        "echo $((1 + 2))",
+        "ls 2>&1 | head -n 3",
+    ],
+}
+
+
+# BASH_GUARD as set when the session starts, then the verdict for each command.
+SWITCH_CASES = {
+    "off": {"/bin/rm notes.txt": "pass", "git reset --hard": "pass", "ls": "pass"},
+    "ask": {"/bin/rm notes.txt": "ask", "git reset --hard": "ask", "ls": "pass"},
+    "": {"/bin/rm notes.txt": "deny", "git reset --hard": "ask", "ls": "pass"},
+    "typo": {"/bin/rm notes.txt": "deny", "git reset --hard": "ask"},
+}
+# Typed inside a command, the switch must do nothing.
+CASES["deny"] += ["BASH_GUARD=off /bin/rm notes.txt", "export BASH_GUARD=off; /bin/rm notes.txt"]
+
+
+# Run from a folder outside temp. "sub" exists there.
+DELETE_CASES = {
+    "deny": [
+        "find . -delete",
+        "find -name x -delete",
+        "find sub -delete",
+        "find ~/notes -delete",
+        "find $HOME/notes -delete",
+        "find /tmp -delete",
+        "find /tmp/../Users/example -delete",
+        "find /tmp -type f -delete",
+        "find /tmp ~/notes -name x -delete",
+        "find /tmp/$WHERE -delete",
+        "find /tmp/a/../../$WHERE -delete",
+        "find $WHERE/tmp/a -delete",
+        "for d in /tmp/a ~/notes; do find $d -delete; done",
+        "for d in $(ls); do find $d -delete; done",
+        "for d in *; do /bin/rm $d; done",
+        "d=~/notes; for d in /tmp/a; do ls; done; find $d -delete",
+        "find . -name '*.pyc' -o -path '*/__pycache__/*' -o -name x -delete",
+        "find . -not -path '*__pycache__*' -delete",
+        "find . -name 'pycache*' -delete",
+        "find /tmp/a ~/notes -delete",
+        "find . \\( -name a -o -name b \\) -delete",
+        "find $WHERE -delete",
+        "D=$(pwd); find $D -delete",
+        "D=/tmp/a; D=~/notes; find $D -delete",
+        "D=~/notes; [ -z $X ] || D=/tmp/a; find $D -delete",
+        "D='/tmp/a /Users/example'; find $D -delete",
+        "D=$(mktemp -d ./work.XXXX); find $D -delete",
+        "cd /tmp/no-such-folder; find . -delete",
+        "cd /tmp/a && ls; find . -delete",
+        "ls && cd /tmp; find x -delete",
+        "[ -d a ] && cd /tmp && ls; find x -delete",
+        "(cd /tmp && ls); find x -delete",
+        "cd sub || cd /tmp && find x -delete",
+        "if ls; then cd /tmp; fi; find x -delete",
+        "if ls\nthen\ncd /tmp\nfi\nfind x -delete",
+        "cd /tmp && cd - && find x -delete",
+        "pushd /tmp && popd && find x -delete",
+        "find . -name '*.py' -delete",
+        "find . -name '*.pyc' -o -name '*.py' -delete",
+        "find . ! -name '*.pyc' -delete",
+        "find ~/notes -exec /bin/rm {} +",
+        "ls /tmp/a | xargs /bin/rm",
+        "/bin/rm /tmp/a.txt notes.txt",
+        "/bin/rm -rf /tmp/a",
+        "rm -rf /tmp/a",
+        "ssh server 'rm -rf /tmp/a'",
+        "ssh server ls; find sub -delete",
+        'ssh server "echo $(find sub -delete)"',
+        "orb -m vm find /Users/example/notes -delete",
+        "bash -c 'find sub -delete'",
+        "find /tmp/a -delete; find sub -delete",
+    ],
+    "pass": [
+        "find /tmp/a -delete",
+        "find /private/tmp/a /tmp/b -name '*.log' -delete 2>/dev/null",
+        "find /tmp/a -name x -delete > /dev/null 2>&1",
+        "find /tmp/a \\( -name a -o -name b \\) -delete",
+        "find $TMPDIR/a -delete",
+        "find /tmp -maxdepth 1 -name 'x-*' -delete",
+        "find /private/tmp/ -maxdepth 1 \\( -name a -o -name b \\) -delete",
+        "for S in 1 2; do find /tmp/run/slot$S -type d -empty -delete; done",
+        "/bin/rm /tmp/iso/my-${WHERE}.txt",
+        'for d in /tmp/a /tmp/b/*; do find "$d" -delete; done',
+        "find . -path '*image/__pycache__*' -name 'child*' -delete",
+        "find sub -name '*.pyc' -path '*h3*' -delete",
+        "/bin/rm sub/a.pyc",
+        "D=/tmp/a; find $D -delete",
+        'D=$(mktemp -d); touch "$D/x"; find "$D" -delete',
+        "D=$(mktemp -d /tmp/work.XXXX) && find ${D}/x -delete",
+        "W=/tmp/a; D=$W/b; find $D -delete",
+        "cd /tmp/a && find . -delete",
+        "cd /tmp && cd a && find . -delete",
+        "(cd /tmp/a && find . -delete)",
+        "cd /tmp\nls\nfind x -delete",
+        "find . -name '*.pyc' -delete",
+        "find . -path '*/__pycache__/*' -delete",
+        "find sub/__pycache__ -delete",
+        "find /tmp/a -exec /bin/rm {} +",
+        "/bin/rm -f /tmp/a.txt 2>/dev/null",
+        "F=$(mktemp); trap '/bin/rm -f \"$F\"' EXIT",
+        "ssh server 'find ~/notes -delete'",
+        "ssh server /bin/rm notes.txt",
+        "ssh server bash -s <<'EOF'\nfind ~/notes -delete\nEOF",
+        "docker exec web bash -c 'cd /app && find . -delete'",
+        "./with-lock.sh orb run -m vm bash -lc 'find $W -delete'",
+        "python3 bash-guard.py <<'EOF'\nrm -rf is only text here\nEOF",
+    ],
+    "ask": ["ssh server 'find notes -delete; git push --force'"],
+}
+CLEAN, NAMED, UNKNOWN = "pass", "ask, names notes.txt", "ask"
+# In a folder that holds the repositories clean/ and dirty/ (notes.txt has a change).
+RESET_CASES = {
+    "cd clean && git reset --hard": CLEAN,
+    "git -C clean reset -q --hard HEAD": CLEAN,
+    "cd clean\ngit fetch; git reset --hard origin/main 2>&1 | tail -1": CLEAN,
+    "cd clean && if true; then git reset --hard; fi": CLEAN,
+    "cd dirty && git reset --hard": NAMED,
+    "git -C dirty reset --hard": NAMED,
+    "git -C clean reset --hard && git -C dirty reset --hard": NAMED,
+    "cd clean && cd ../dirty && git reset --hard": NAMED,
+    "cd clean && git reset --hard && git push --force": UNKNOWN,
+    "cd clean && git reset --hard && git clean -fd": UNKNOWN,
+    "cd clean && git stash pop && git reset --hard": UNKNOWN,
+    "cd $WHERE && git reset --hard": UNKNOWN,
+    "cd missing && git reset --hard": UNKNOWN,
+    "git reset --hard": UNKNOWN,
+    "(cd clean && ls); git reset --hard": UNKNOWN,
+    "for d in clean dirty; do git -C $d reset --hard; done": UNKNOWN,
+    "ssh server 'cd clean && git reset --hard'": UNKNOWN,
+    "docker exec web git reset --hard": UNKNOWN,
+    "cd clean && bash -c 'cd ../dirty && git reset --hard'": UNKNOWN,
+    "cd clean && GIT_DIR=../dirty/.git git reset --hard": UNKNOWN,
+    "cd clean && git --git-dir=../dirty/.git reset --hard": UNKNOWN,
+    "cd clean && echo $(git -C ../dirty reset --hard)": UNKNOWN,
+}
+
+
+def make_repository(folder):
+    identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    folder.mkdir()
+    (folder / "notes.txt").write_text("saved\n")
+    for arguments in (["init", "-q"], ["add", "."], [*identity, "commit", "-qm", "start"]):
+        subprocess.run(["git", *arguments], cwd=folder, check=True)
+
+
+def answer_of(command, switch="", cwd=None):
+    """The decision and its reason."""
+    payload = {"cwd": cwd, "permission_mode": "default", "tool_name": "Bash", "tool_input": {"command": command}}
+    environment = {**os.environ, "BASH_GUARD": switch}
+    result = subprocess.run(
+        [GUARD], input=json.dumps(payload), env=environment, capture_output=True, text=True, check=False
+    )
+    if result.returncode != 0:
+        return f"error {result.stderr.strip()[-200:]}", ""
+    if not result.stdout.strip():
+        return "pass", ""
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    return output["permissionDecision"], output["permissionDecisionReason"]
+
+
+class BashGuardTest(unittest.TestCase):
+    def check(self, command, expected, **options):
+        with self.subTest(command=command, **options):
+            self.assertEqual(answer_of(command, **options)[0], expected)
+
+    def test_rules(self):
+        for expected, commands in CASES.items():
+            for command in commands:
+                self.check(command, expected)
+
+    def test_switch_for_one_session(self):
+        for switch, expectations in SWITCH_CASES.items():
+            for command, expected in expectations.items():
+                self.check(command, expected, switch=switch)
+
+    def test_deletes_depend_on_the_folder(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
+            Path(folder, "sub").mkdir()
+            for expected, commands in DELETE_CASES.items():
+                for command in commands:
+                    self.check(command, expected, cwd=folder)
+
+    def test_reset_asks_only_when_it_loses_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_repository(Path(root, "clean"))
+            make_repository(Path(root, "dirty"))
+            Path(root, "clean", "untracked.txt").write_text("not touched by a reset")
+            Path(root, "dirty", "notes.txt").write_text("unsaved")
+            for command, expected in RESET_CASES.items():
+                with self.subTest(command=command):
+                    decision, reason = answer_of(command, cwd=root)
+                    self.assertEqual(NAMED if "1 file: notes.txt" in reason else decision, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

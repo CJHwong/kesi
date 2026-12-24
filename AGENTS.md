@@ -114,6 +114,7 @@ python3 -m unittest discover -s plugins/media/skills/transcribe-recording/tests
 python3 -m unittest discover -s plugins/agent-homes/skills/manage-claude-profile/scripts -p 'test_*.py'
 python3 -m unittest discover -s plugins/agent-homes/skills/sync-codex-sessions/scripts -p 'test_*.py'
 python3 -m unittest discover -s plugins/kit/skills/babysit/scripts -p 'test_*.py'
+python3 -m unittest discover -s plugins/bash-guard/tests
 /usr/bin/python3 -m unittest discover -s my-tools/mosh-tailcat/tests
 /usr/bin/python3 -m unittest discover -s my-tools/ssh-route/tests
 claude plugin test claude-ollama/mods/quick-messages

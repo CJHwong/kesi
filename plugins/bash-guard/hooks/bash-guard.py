@@ -73,11 +73,15 @@ class Scene:
         self.folder = folder
         self.variables = dict(variables)
         self.machine = machine
+        # A loop variable keeps only its first value, so a check on the disk misses the others.
+        self.has_loop = False
 
     def copy(self, machine=None):
         # What runs on another machine stays there, also inside a container.
         kept = self.machine if self.machine == "other" else machine or self.machine
-        return Scene(self.folder, self.variables, kept)
+        scene = Scene(self.folder, self.variables, kept)
+        scene.has_loop = self.has_loop
+        return scene
 
     def expand(self, word):
         """The word with its variables filled in, or None."""
@@ -102,6 +106,7 @@ class Scene:
 
     def remember_loop(self, name, values):
         """Keep the variable of `for NAME in ...` when every value is a temp path."""
+        self.has_loop = self.has_loop or len(values) > 1
         paths = [self.resolve(value) or "" for value in values]
         is_temp = paths and name not in self.variables and all(path.startswith(TEMP_FOLDERS) for path in paths)
         self.variables[name] = paths[0] if is_temp else None
@@ -353,6 +358,7 @@ def is_temp_repository(word, scene):
     path = scene.expand(word) or ""
     # The real $TMPDIR is not known here, so a link in it would go unseen.
     is_unsure = re.search(r"[*?\[{]|\.\.|/TMPDIR", path)
+    is_unsure = is_unsure or scene.has_loop and "$" in word
     if scene.machine != "mac" or is_unsure or not re.match(r"(/private)?/tmp/.", path):
         return False
     # The places where git looks for the repository. A .git file means a worktree: its

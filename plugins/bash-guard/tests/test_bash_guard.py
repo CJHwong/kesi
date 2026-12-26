@@ -218,6 +218,8 @@ PUSH_CASES = {
         "D=TEMP/real; git push -f $D/x.git main",
         "D=$(mktemp -d); git init -q --bare $D; git push -f $D main",
         "git push -f /private/tmp/no-such-folder main",
+        "for d in TEMP/real; do git push -f $d main; done",
+        "for b in one two; do git push -f TEMP/real $b; done",
     ],
     "deny": [
         "git push -f origin main",
@@ -247,6 +249,10 @@ PUSH_CASES = {
         "ssh server 'git push -f TEMP/real main'",
         "docker exec web git push -f TEMP/real main",
         "git push -f TEMP/real main && git push -f origin main",
+        "for d in TEMP/real TEMP/worktree; do git push -f $d main; done",
+        "for d in TEMP/real TEMP/link; do D=$d/x; git push -f $D main; done",
+        "for d in TEMP/real TEMP/link; do bash -c \"git push -f $d main\"; done",
+        "for d in TEMP/real TEMP/link; do echo $(git push -f $d main); done",
     ],
 }
 # Codex runs the command after an "ask", and it does not load a trash alias for rm.

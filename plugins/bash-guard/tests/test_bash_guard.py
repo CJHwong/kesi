@@ -61,13 +61,13 @@ CASES = {
         "git -c core.hooksPath=/dev/null commit -m x",
         "gt submit --no-verify",
         "echo it's broken && rm -rf build",
-    ],
-    "ask": [
         "git push --force",
         "git push -f origin topic",
         "git push -fu origin topic",
         "git push origin +main",
         "cd app && git push --force",
+    ],
+    "ask": [
         "git reset --hard HEAD~3",
         "git clean -fdx",
     ],
@@ -107,7 +107,7 @@ CASES = {
 # BASH_GUARD as set when the session starts, then the verdict for each command.
 SWITCH_CASES = {
     "off": {"/bin/rm notes.txt": "pass", "git reset --hard": "pass", "ls": "pass"},
-    "ask": {"/bin/rm notes.txt": "ask", "git reset --hard": "ask", "ls": "pass"},
+    "ask": {"/bin/rm notes.txt": "ask", "git reset --hard": "ask", "git push -f": "ask", "ls": "pass"},
     "": {"/bin/rm notes.txt": "deny", "git reset --hard": "ask", "ls": "pass"},
     "typo": {"/bin/rm notes.txt": "deny", "git reset --hard": "ask"},
 }
@@ -205,7 +205,55 @@ DELETE_CASES = {
         "./with-lock.sh orb run -m vm bash -lc 'find $W -delete'",
         "python3 bash-guard.py <<'EOF'\nrm -rf is only text here\nEOF",
     ],
-    "ask": ["ssh server 'find notes -delete; git push --force'"],
+    "ask": ["ssh server 'find notes -delete; git clean -fd'"],
+}
+# TEMP is a folder in /tmp. It holds "real", "link" (a link to a folder outside temp),
+# "linked-git" (its .git is such a link) and "worktree" (its branches live outside temp).
+PUSH_CASES = {
+    "pass": [
+        "git push -f TEMP/real main",
+        "git push TEMP/real +main",
+        "git push --force -- TEMP/real main 2>&1 | tail -1",
+        "git -C TEMP/real push -q -f TEMP/new.git abc:refs/heads/main",
+        "D=TEMP/real; git push -f $D/x.git main",
+        "D=$(mktemp -d); git init -q --bare $D; git push -f $D main",
+        "git push -f /private/tmp/no-such-folder main",
+        "for d in TEMP/real; do git push -f $d main; done",
+        "for b in one two; do git push -f TEMP/real $b; done",
+    ],
+    "deny": [
+        "git push -f origin main",
+        "git push -f origin TEMP/real",
+        "git push -f",
+        "cd TEMP && git push -f real main",
+        "git push -f ./tmp/real main",
+        "git push -f https://example.com/tmp/real.git main",
+        "git push -f file:///tmp/real main",
+        "git push -f example.com:/tmp/real main",
+        "git push -f /tmp main",
+        "git push -f ~/notes main",
+        "git push -f /tmp/../Users/example/notes main",
+        "git push -f TEMP/link/../real main",
+        "git push -f TEMP/link main",
+        "git push -f TEMP/link/notes main",
+        "git push -f TEMP/linked-git main",
+        "git push -f TEMP/worktree main",
+        "git push -f TEMP/* main",
+        "git push -f $WHERE main",
+        "git push -f TEMP/$WHERE main",
+        "git push -f $TMPDIR/real main",
+        "git push -f -o TEMP/real origin main",
+        "git push -fo TEMP/real origin main",
+        "git push -f --push-option TEMP/real origin main",
+        "git push -f --repo TEMP/real",
+        "ssh server 'git push -f TEMP/real main'",
+        "docker exec web git push -f TEMP/real main",
+        "git push -f TEMP/real main && git push -f origin main",
+        "for d in TEMP/real TEMP/worktree; do git push -f $d main; done",
+        "for d in TEMP/real TEMP/link; do D=$d/x; git push -f $D main; done",
+        "for d in TEMP/real TEMP/link; do bash -c \"git push -f $d main\"; done",
+        "for d in TEMP/real TEMP/link; do echo $(git push -f $d main); done",
+    ],
 }
 # Codex runs the command after an "ask", and it does not load a trash alias for rm.
 CODEX_CASES = {
@@ -243,7 +291,7 @@ RESET_CASES = {
     "git -C dirty reset --hard": NAMED,
     "git -C clean reset --hard && git -C dirty reset --hard": NAMED,
     "cd clean && cd ../dirty && git reset --hard": NAMED,
-    "cd clean && git reset --hard && git push --force": UNKNOWN,
+    "cd clean && git reset --hard && git push --force": "deny",
     "cd clean && git reset --hard && git clean -fd": UNKNOWN,
     "cd clean && git stash pop && git reset --hard": UNKNOWN,
     "cd $WHERE && git reset --hard": UNKNOWN,
@@ -308,6 +356,20 @@ class BashGuardTest(unittest.TestCase):
                 for command in commands:
                     self.check(command, expected, cwd=folder)
 
+    def test_force_push_passes_only_into_a_temp_folder(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as home, tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            make_repository(Path(home, "notes"))
+            Path(temp, "real").mkdir()
+            Path(temp, "link").symlink_to(home)
+            Path(temp, "linked-git").mkdir()
+            Path(temp, "linked-git", ".git").symlink_to(Path(home, "notes", ".git"))
+            add_worktree = ["git", "worktree", "add", "-q", "--detach", f"{temp}/worktree"]
+            subprocess.run(add_worktree, cwd=Path(home, "notes"), check=True)
+            for expected, commands in PUSH_CASES.items():
+                for command in commands:
+                    self.check(command.replace("TEMP", temp), expected, cwd=home)
+                    self.check(command.replace("TEMP", temp), expected, cwd=home, codex=True)
+
     def test_codex_never_gets_a_question(self):
         with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
             Path(folder, "sub").mkdir()
@@ -318,7 +380,8 @@ class BashGuardTest(unittest.TestCase):
                     self.check(command, "pass", cwd=folder, codex=True, switch="off")
 
     def test_codex_says_what_to_do_instead(self):
-        self.assertIn("Ask the user to run it.", answer_of("git push --force", codex=True)[1])
+        self.assertIn("Ask the user to run it.", answer_of("git clean -fd", codex=True)[1])
+        self.assertIn("`--force-with-lease`", answer_of("git push --force", codex=True)[1])
         for command in ("rm notes.txt", "rm -rf build", "find . -delete"):
             reason = answer_of(command, codex=True)[1]
             self.assertIn("`trash`", reason)

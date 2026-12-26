@@ -27,7 +27,7 @@ DENY_NO_VERIFY = "Skipping git hooks is blocked. Fix the hook failure instead."
 RM_NAME = "rm" if IN_CODEX else "Calling rm by its path"
 DENY_RM_PATH = f"{RM_NAME} is blocked outside temp folders: it skips the trash. {TRASH_ADVICE}"
 DENY_FIND = f"find -delete is blocked outside temp folders: it skips the trash. {TRASH_ADVICE}"
-ASK_FORCE_PUSH = "This force push can drop commits on the remote."
+DENY_FORCE_PUSH = "Plain force push is blocked. Use `--force-with-lease`, which stops if someone else pushed."
 ASK_RESET = "git reset --hard drops uncommitted changes."
 # More names than this would push the answers off the screen.
 MAX_LISTED = 20
@@ -52,6 +52,8 @@ HOOKED = {"commit", "merge", "rebase", "cherry-pick", "revert", "am", "pull", "p
 GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 COMMIT_VALUE_OPTIONS = {"-m", "-F", "-C", "-c", "-t", "--message", "--file", "--author", "--date"}
 COMMIT_VALUE_LETTERS = "mFCctuS"
+# git push options that take no value, so the word after them can be the target.
+PUSH_FLAGS = re.compile(r"-[fquv]+|--|--(force|quiet|verbose|set-upstream|all|tags|mirror)")
 
 VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 MAKES_TEMP = re.compile(r"\s*mktemp(\s+-[dqu]+|\s+-t\s+[\w.-]+|\s+/tmp/[\w.-]+)*\s*")
@@ -71,11 +73,15 @@ class Scene:
         self.folder = folder
         self.variables = dict(variables)
         self.machine = machine
+        # A loop variable keeps only its first value, so a check on the disk misses the others.
+        self.has_loop = False
 
     def copy(self, machine=None):
         # What runs on another machine stays there, also inside a container.
         kept = self.machine if self.machine == "other" else machine or self.machine
-        return Scene(self.folder, self.variables, kept)
+        scene = Scene(self.folder, self.variables, kept)
+        scene.has_loop = self.has_loop
+        return scene
 
     def expand(self, word):
         """The word with its variables filled in, or None."""
@@ -100,6 +106,7 @@ class Scene:
 
     def remember_loop(self, name, values):
         """Keep the variable of `for NAME in ...` when every value is a temp path."""
+        self.has_loop = self.has_loop or len(values) > 1
         paths = [self.resolve(value) or "" for value in values]
         is_temp = paths and name not in self.variables and all(path.startswith(TEMP_FOLDERS) for path in paths)
         self.variables[name] = paths[0] if is_temp else None
@@ -336,7 +343,39 @@ def commit_skips_hooks(arguments):
     return False
 
 
-def check_git(arguments):
+def push_target(options):
+    """The repository a push names, or None when an option before it may take a value."""
+    for word in options:
+        if not word.startswith("-"):
+            return word
+        if not PUSH_FLAGS.fullmatch(word):
+            return None
+    return None
+
+
+def is_temp_repository(word, scene):
+    """Whether the word is a full path in /tmp on this machine, to a repository that lives there."""
+    path = scene.expand(word) or ""
+    # The real $TMPDIR is not known here, so a link in it would go unseen.
+    is_unsure = re.search(r"[*?\[{]|\.\.|/TMPDIR", path)
+    is_unsure = is_unsure or scene.has_loop and "$" in word
+    if scene.machine != "mac" or is_unsure or not re.match(r"(/private)?/tmp/.", path):
+        return False
+    # The places where git looks for the repository. A .git file means a worktree: its
+    # branches live in another repository.
+    places = [path, f"{path}/.git", f"{path}.git", f"{path}.git/.git"]
+    return all(os.path.realpath(place).startswith(TEMP_FOLDERS) and not os.path.isfile(place) for place in places)
+
+
+def check_push(options, scene):
+    options = drop_redirections(options)
+    is_forced = "--force" in options or has_letter(options, "f") or any(word.startswith("+") for word in options)
+    if not is_forced or is_temp_repository(push_target(options) or "", scene):
+        return None
+    return "deny", DENY_FORCE_PUSH
+
+
+def check_git(arguments, scene):
     has_other_hooks = False
     while arguments and arguments[0].startswith("-"):
         takes_value = arguments[0] in GIT_VALUE_OPTIONS
@@ -355,8 +394,7 @@ def check_git(arguments):
     if subcommand == "rm":
         return check_rm(options)
     if subcommand == "push":
-        is_forced = "--force" in options or has_letter(options, "f") or any(word.startswith("+") for word in options)
-        return ("ask", ASK_FORCE_PUSH) if is_forced else None
+        return check_push(options, scene)
     if subcommand == "reset" and "--hard" in options:
         return "ask", ASK_RESET
     if subcommand == "clean":
@@ -395,7 +433,7 @@ def check_command(words, scene=None):
     if program == "find":
         return check_find(arguments, scene)
     if program == "git":
-        return check_git(arguments)
+        return check_git(arguments, scene)
     if program not in READERS and "--no-verify" in arguments:
         return "deny", DENY_NO_VERIFY
     return None

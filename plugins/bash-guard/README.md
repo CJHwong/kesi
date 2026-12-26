@@ -24,7 +24,7 @@ trust it. Do it again after an update that changes the hook.
 | `find -delete`, or `rm` called by its path (`/bin/rm`) | Refused, except in temp folders, for caches such as `__pycache__`, and on another machine or in a container |
 | `git commit --no-verify`, `-n`, or a changed `core.hooksPath` | Refused |
 | `git reset --hard` | Asks when it would drop uncommitted changes, and names the files |
-| `git push --force`, `-f` or `+branch` | Asks. `--force-with-lease` passes. |
+| `git push --force`, `-f` or `+branch` | Refused, except to a full path in `/tmp` on this machine. `--force-with-lease` passes. |
 | `git clean -f` | Asks |
 
 It reads the words the shell would run, so `grep 'rm -rf' notes.md` passes. It also

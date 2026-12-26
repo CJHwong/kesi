@@ -52,6 +52,8 @@ python3 <this-skill-directory>/scripts/merge-sessions.py --peer <ssh-alias> --up
 ```
 
 This option accepts strict transcript extensions. Without `--prefer-newer`, it stops if both histories contain separate changes.
+It checks each part of a split transcript. A longer current part cannot replace a divergent earlier part.
+Conflicting directions or missing earlier parts appear in the conflict reports.
 It also stops if the target changes after its snapshot.
 With `--prefer-newer`, it copies the newer history and updates the current transcript path.
 
@@ -74,6 +76,14 @@ Backups use `~/.codex/session-merge-backups/` on both machines.
 Each run records its plans in the local `plans.json` file. Each import preserves
 the previous databases under `before-import/`. Imports commit separately on each
 machine. If the second machine fails, the first import can remain complete.
+
+During publication, `~/.codex/.session-merge-pending.json` records the affected session IDs,
+file fingerprints, database row fingerprints and backup location. On an interruption,
+run a normal sync again. Before taking snapshots it checks both machines, rolls back
+an incomplete import or verifies a completed one. Recovery touches only the affected
+history rows and transcript files. If another process changed these records, recovery
+stops. Keep the pending file and its referenced backup together for review.
+A dry run stops when recovery is pending so it cannot change live session data.
 
 After both imports succeed, the script writes `success.json` on both machines.
 It then removes all successful backup sets on each machine.

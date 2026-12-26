@@ -4,7 +4,7 @@
 Run here: python3 <this-skill-directory>/scripts/merge-sessions.py --peer <ssh-alias>
 Preview: add --dry-run.
 Use --interactive to confirm shared transcript updates and active-process overrides.
-Divergent transcripts always stop the merge.
+Split histories must agree across all transcript parts before an extension.
 Successful runs remove their temporary backup sets on each machine.
 Failed and unverified runs remain available for review.
 """
@@ -29,6 +29,7 @@ from pathlib import Path
 
 
 DATABASES = ("state_5.sqlite", "thread_history_1.sqlite")
+PENDING = ".session-merge-pending.json"
 ARCHIVE_ROOTS = {"local.tar.gz": "original", "original.tar.gz": "original",
                  "peer.tar.gz": "peer/snapshot", "incoming.tar.gz": "received/snapshot"}
 UUID_PATTERN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -190,7 +191,7 @@ def make_plan(baseline, incoming, update_existing=False, prefer_newer=False):
     plan = {"new": [], "extend": [], "unchanged": 0, "keep_longer": 0}
     if prefer_newer:
         plan.update(replace=[], keep_newer=0)
-    conflicts = []
+    conflicts = {}
     for session_id, entry in received.items():
         classify_session(session_id, entry, original, baseline, incoming, plan, conflicts, prefer_newer)
     if conflicts:
@@ -207,25 +208,63 @@ def make_plan(baseline, incoming, update_existing=False, prefer_newer=False):
     return plan
 
 
+def compare_part(baseline, incoming, old, new):
+    """Return the direction of a strict extension, or a conflict for incomparable parts."""
+    if old["sha256"] == new["sha256"]:
+        return "unchanged"
+    left, right = baseline / old["path"], incoming / new["path"]
+    if old["size"] < new["size"] and is_prefix(left, right):
+        return "extend"
+    if old["size"] > new["size"] and is_prefix(right, left):
+        return "keep_longer"
+    return "conflict"
+
+
 def classify_session(session_id, entry, original, baseline, incoming, plan, conflicts, prefer_newer=False):
     previous = original.get(session_id)
     if previous is None:
         plan["new"].append(session_id)
         return
-    if previous["sha256"] == entry["sha256"]:
+    before = {part["path"]: part for part in previous["files"]}
+    after = {part["path"]: part for part in entry["files"]}
+    split = len(before) > 1 or len(after) > 1
+    if split:
+        parts = [(before[path], after[path]) for path in sorted(before.keys() & after.keys())]
+    else:
+        parts = [(previous, entry)]
+    changed = [(old, new, compare_part(baseline, incoming, old, new))
+               for old, new in parts if old["sha256"] != new["sha256"]]
+    directions = {direction for _, _, direction in changed}
+    # A rollover can append a new current part to an intact earlier history.
+    # A missing side file with the same current part has no proof of lineage.
+    layout_changed = split and (before.keys() != after.keys() or previous["path"] != entry["path"])
+    if layout_changed:
+        if before.keys() < after.keys() and entry["path"] not in before:
+            directions.add("extend")
+        elif after.keys() < before.keys() and previous["path"] not in after:
+            directions.add("keep_longer")
+        else:
+            directions.add("conflict")
+    if not directions:
         plan["unchanged"] += 1
-        return
-    old_path = baseline / previous["path"]
-    new_path = incoming / entry["path"]
-    if previous["size"] < entry["size"] and is_prefix(old_path, new_path):
+    elif directions == {"extend"}:
         plan["extend"].append(session_id)
-        return
-    if previous["size"] > entry["size"] and is_prefix(new_path, old_path):
+    elif directions == {"keep_longer"}:
         plan["keep_longer"] += 1
-        return
-    if prefer_newer and choose_newer_history(session_id, old_path, new_path, plan):
-        return
-    conflicts.append(session_id)
+    else:
+        # After a rollover one side's current file can be the other's earlier
+        # part. Only compare timestamps when both sides agree on the layout
+        # and the shared current part is the sole disagreement.
+        can_choose = not split or (
+            not layout_changed and all(old["path"] == previous["path"] for old, _, _ in changed)
+        )
+        if (prefer_newer and can_choose
+                and choose_newer_history(session_id, baseline / previous["path"], incoming / entry["path"], plan)):
+            return
+        pairs = [(old, new) for old, new, direction in changed if direction == "conflict"]
+        if not pairs:
+            pairs = [(old, new) for old, new, _ in changed] or [(previous, entry)]
+        conflicts[session_id] = (pairs, sorted(before.keys() ^ after.keys()) if split else [])
 
 
 def session_updates(plan):
@@ -316,10 +355,16 @@ def conflict_cause(left, right, evidence):
 
 
 def write_conflict_reports(baseline, incoming, identifiers):
-    original = read_manifest(baseline)["sessions"]
-    received = read_manifest(incoming)["sessions"]
-    conflicts = [explain_conflict(identifier, baseline, incoming, original[identifier], received[identifier])
-                 for identifier in identifiers]
+    conflicts = []
+    for identifier, (pairs, unmatched) in identifiers.items():
+        for old, new in pairs:
+            detail = explain_conflict(identifier, baseline, incoming, old, new)
+            if unmatched or old["sha256"] == new["sha256"] or not all(
+                    detail["evidence"][key] for key in ("baseline_records_after_prefix", "incoming_records_after_prefix")):
+                detail["cause"] = "The split histories lack one consistent direction of extension."
+                detail["possible_cause"] = "A part may be missing, or the parts may have advanced separately."
+                detail["unmatched_paths"] = unmatched
+            conflicts.append(detail)
     report = {"stage": "planning", "conflicts": conflicts}
     destination = baseline.parent
     (destination / "conflicts.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -342,6 +387,8 @@ def format_conflict(conflict):
              f"Incoming records after the prefix: {evidence['incoming_records_after_prefix']}", "",
              f"Baseline snapshot: `{conflict['baseline_snapshot']}`", "",
              f"Incoming snapshot: `{conflict['incoming_snapshot']}`", "", "Proposed fix:", ""]
+    if conflict.get("unmatched_paths"):
+        lines[2:2] = ["Unmatched parts: " + ", ".join(conflict["unmatched_paths"]), ""]
     lines.extend(f"{index}. {step}" for index, step in enumerate(conflict["proposed_fix"], 1))
     return lines + [""]
 
@@ -414,7 +461,7 @@ def import_thread(target, source, session_id, path, replace):
     import_parent(target, source, "projects", record.get("project_id"))
     import_parent(target, source, "thread_sections", record.get("thread_section_id"))
     record["rollout_path"] = str(path)
-    if replace:
+    if replace and rows_for(target, "threads", "id", session_id):
         assignments = ",".join(f"{quoted(name)}=?" for name in record if name != "id")
         target.execute(f"UPDATE threads SET {assignments} WHERE id=?",
                        [value for name, value in record.items() if name != "id"] + [session_id])
@@ -445,6 +492,10 @@ def check_target(home, baseline, incoming, plan, state):
             check_new_transcripts(home, received[session_id])
         for session_id in session_updates(plan):
             check_existing(home, original[session_id], session_id, snapshot, state)
+            known = {part["path"] for part in original[session_id]["files"]}
+            for part in received[session_id]["files"]:
+                if part["path"] not in known and (home / part["path"]).exists():
+                    raise MergeError(f"Target transcript appeared after snapshot: {part['path']}")
 
 
 def check_new_transcripts(home, entry):
@@ -474,7 +525,187 @@ def codex_processes():
     return found
 
 
+@contextlib.contextmanager
+def import_lock(home):
+    # Peer helpers run in separate processes, outside the initiating machine's lock.
+    with (home / ".session-merge-import.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def sync_directory(directory):
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def record_phase(home, journal, phase):
+    journal["phase"] = phase
+    temporary = home / (PENDING + ".tmp-" + uuid.uuid4().hex)
+    try:
+        with temporary.open("x") as stream:
+            json.dump(journal, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, home / PENDING)
+        sync_directory(home)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def clear_pending(home):
+    (home / PENDING).unlink()
+    sync_directory(home)
+
+
+def selected_digest(connection, tables, selected):
+    # Hash only this import's rows. Another session may have advanced since the crash.
+    digest = hashlib.sha256()
+    for table, field in sorted(tables.items()):
+        for session_id in selected:
+            rows = rows_for(connection, table, field, session_id)
+            records = sorted(repr(tuple(row)) for row in rows)
+            digest.update(repr((table, session_id, records)).encode())
+    return digest.hexdigest()
+
+
+def database_digests(connections, journal):
+    return [selected_digest(db, tables, journal["selected"])
+            for db, tables in zip(connections, journal["tables"])]
+
+
+def transcript_hash(path):
+    if path.is_symlink():
+        raise MergeError(f"Refusing transcript symlink: {path}")
+    return fingerprint(path)["sha256"] if path.exists() else None
+
+
+def durable_copy(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    with destination.open("rb") as stream:
+        os.fsync(stream.fileno())
+    sync_directory(destination.parent)
+
+
+def stage_transcripts(home, baseline, incoming, backup, selected):
+    original = read_manifest(baseline)["sessions"]
+    incoming_sessions = read_manifest(incoming)["sessions"]
+    changes = {}
+    for session_id in selected:
+        previous = {item["path"]: item["sha256"] for item in original.get(session_id, {}).get("files", [])}
+        for part in incoming_sessions[session_id]["files"]:
+            relative = part["path"]
+            old, new = previous.get(relative), part["sha256"]
+            if old == new:
+                continue
+            if relative in changes or transcript_hash(home / relative) != old:
+                raise MergeError(f"Target transcript changed after snapshot: {relative}")
+            if old is not None:
+                copy = backup / "transcripts" / relative
+                durable_copy(home / relative, copy)
+                if transcript_hash(copy) != old:
+                    raise MergeError(f"Target transcript changed during backup: {relative}")
+            changes[relative] = [old, new]
+    return changes
+
+
+def publish_transcript(home, source, relative, old, new):
+    destination = home / relative
+    temporary = destination.with_name(destination.name + ".merge-" + uuid.uuid4().hex)
+    try:
+        durable_copy(source, temporary)
+        if transcript_hash(temporary) != new or transcript_hash(destination) != old:
+            raise MergeError(f"Transcript changed during import: {relative}")
+        if old is None:
+            os.link(temporary, destination)
+        else:
+            os.replace(temporary, destination)
+        sync_directory(destination.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def recover_pending(home):
+    marker = home / PENDING
+    if not marker.exists():
+        return
+    journal = json.loads(marker.read_text())
+    backup = Path(journal["backup"])
+    with contextlib.ExitStack() as stack:
+        targets = open_targets(home, stack)
+        current = database_digests(targets, journal)
+        before, after = journal["before"], journal["after"]
+        # A crash can fall after a commit but before its phase record.
+        finished = current == after and (current[0] != before[0] or journal["phase"] == "committed")
+        if not finished and (current[0] != before[0] or current[1] not in (before[1], after[1])):
+            raise MergeError(f"Selected database rows changed since interruption. Inspect {backup}")
+        restore = []
+        for relative, (old, new) in journal["files"].items():
+            parts = Path(relative).parts
+            if not parts or parts[0] not in ("sessions", "archived_sessions") or ".." in parts:
+                raise MergeError("Unsafe transcript path in recovery record")
+            live = transcript_hash(home / relative)
+            if live not in (old, new) or (finished and live != new):
+                raise MergeError(f"Transcript changed since interruption: {relative}. Inspect {backup}")
+            if not finished and live == new:
+                saved = backup / "transcripts" / relative
+                if old is not None and transcript_hash(saved) != old:
+                    raise MergeError(f"Missing or damaged rollback transcript: {saved}")
+                restore.append((relative, saved, old, new))
+        if not finished and current[1] != before[1]:
+            history = stack.enter_context(contextlib.closing(read_database(backup / DATABASES[1])))
+            for table in journal["tables"][1]:
+                for session_id in journal["selected"]:
+                    copy_thread_table(targets[1], history, table, session_id, replace=True)
+            if database_digests(targets, journal) != before:
+                raise MergeError(f"History rollback verification failed. Inspect {backup}")
+            check_integrity(targets)
+            targets[1].commit()
+        for relative, saved, old, new in restore:
+            if old is None:
+                if transcript_hash(home / relative) != new:
+                    raise MergeError(f"Transcript changed during recovery: {relative}")
+                (home / relative).unlink()
+                sync_directory((home / relative).parent)
+            else:
+                publish_transcript(home, saved, relative, new, old)
+        clear_pending(home)
+    action = "Verified" if finished else "Rolled back"
+    announce(f"{action} interrupted import. Backups: {backup}")
+
+
+def recover_before_sync(home, dry_run):
+    with import_lock(home):
+        if dry_run and (home / PENDING).exists():
+            raise MergeError("An interrupted import needs recovery. Run a normal sync before previewing.")
+        recover_pending(home)
+
+
+def open_targets(home, stack):
+    targets = []
+    for name in DATABASES:
+        connection = stack.enter_context(contextlib.closing(sqlite3.connect(home / name, timeout=60)))
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+        targets.append(connection)
+    return targets
+
+
 def apply_merge(home, baseline, incoming, backup, update_existing=False, allow_running=False, prefer_newer=False):
+    with import_lock(home):
+        recover_pending(home)
+        try:
+            return import_sessions(home, baseline, incoming, backup, update_existing, allow_running, prefer_newer)
+        except BaseException:
+            # Closing the connections rolled back any transaction that had not committed.
+            recover_pending(home)
+            raise
+
+
+def import_sessions(home, baseline, incoming, backup, update_existing, allow_running, prefer_newer):
     plan = make_plan(baseline, incoming, update_existing, prefer_newer)
     if session_updates(plan) and not allow_running and codex_processes():
         raise MergeError("Close running Codex processes before updating existing sessions")
@@ -482,26 +713,33 @@ def apply_merge(home, baseline, incoming, backup, update_existing=False, allow_r
     if not selected:
         return {"imported": 0, "extended": 0, "unchanged": plan["unchanged"]}
     backup.mkdir(parents=True, exist_ok=True)
-    sources = [read_database(incoming / name) for name in DATABASES]
-    targets = [sqlite3.connect(home / name, timeout=60) for name in DATABASES]
-    for connection in targets:
-        connection.row_factory = sqlite3.Row
-    published = []
-    try:
-        prepare_databases(home, backup, targets, sources)
+    with contextlib.ExitStack() as stack:
+        sources = [stack.enter_context(contextlib.closing(read_database(incoming / name))) for name in DATABASES]
+        targets = open_targets(home, stack)
+        for name, target, source in zip(DATABASES, targets, sources):
+            validate_schema(target, source)
+            backup_database(home / name, backup / name)
         check_target(home, baseline, incoming, plan, targets[0])
-        count = import_selected(home, incoming, plan, sources, targets, backup, published)
+        state = {"threads": "id"}
+        state.update({table: "thread_id" for table in STATE_TABLES if table in table_names(sources[0])})
+        if "thread_spawn_edges" in table_names(sources[0]):
+            state["thread_spawn_edges"] = "child_thread_id"
+        history = {table: "thread_id" for table in table_names(sources[1]) - {"_sqlx_migrations"}}
+        journal = {"backup": str(backup.resolve()), "selected": selected, "tables": [state, history]}
+        journal["before"] = database_digests(targets, journal)
+        count = import_selected(home, incoming, plan, sources, targets, history)
         check_integrity(targets)
-        for connection in reversed(targets):
-            connection.commit()
-    except BaseException:
-        for connection in targets:
-            connection.rollback()
-        restore_transcripts(published)
-        raise
-    finally:
-        for connection in sources + targets:
-            connection.close()
+        journal["after"] = database_digests(targets, journal)
+        journal["files"] = stage_transcripts(home, baseline, incoming, backup, selected)
+        record_phase(home, journal, "prepared")
+        for relative, (old, new) in journal["files"].items():
+            publish_transcript(home, incoming / relative, relative, old, new)
+        record_phase(home, journal, "published")
+        targets[1].commit()
+        record_phase(home, journal, "history")
+        targets[0].commit()
+        record_phase(home, journal, "committed")
+        clear_pending(home)
     result = {"imported": len(plan["new"]), "extended": len(plan["extend"]),
               "indexed": count, "backup": str(backup)}
     if prefer_newer:
@@ -509,73 +747,25 @@ def apply_merge(home, baseline, incoming, backup, update_existing=False, allow_r
     return result
 
 
-def prepare_databases(home, backup, targets, sources):
-    for index, name in enumerate(DATABASES):
-        validate_schema(targets[index], sources[index])
-        backup_database(home / name, backup / name)
-        targets[index].execute("BEGIN IMMEDIATE")
-
-
-def import_selected(home, incoming, plan, sources, targets, backup, published):
+def import_selected(home, incoming, plan, sources, targets, history):
     received = read_manifest(incoming)["sessions"]
-    history_tables = table_names(sources[1]) - {"_sqlx_migrations"}
     count = 0
     for session_id in plan["new"] + session_updates(plan):
-        entry = received[session_id]
+        path = home / received[session_id]["path"]
         replace = session_id in session_updates(plan)
-        path = publish_session(home, incoming, entry, backup, replace, published)
-        count += import_thread(targets[0], sources[0], session_id, path, replace)
-        for table in history_tables:
+        if not import_thread(targets[0], sources[0], session_id, path, replace):
+            continue  # Unindexed transcripts transfer without orphan history rows.
+        count += 1
+        for table in history:
             copy_thread_table(targets[1], sources[1], table, session_id, replace)
         copy_spawn_edge(targets[0], sources[0], session_id)
     return count
-
-
-def publish_session(home, incoming, entry, backup, replace, published):
-    for transcript in entry["files"]:
-        relative = transcript["path"]
-        destination = home / relative
-        if destination.exists() and fingerprint(destination)["sha256"] == transcript["sha256"]:
-            continue
-        if destination.exists() and not replace:
-            raise MergeError(f"Transcript appeared during import: {relative}")
-        publish_transcript(home, incoming / relative, relative, backup, destination.exists(), published)
-    return home / entry["path"]
 
 
 def copy_spawn_edge(target, source, session_id):
     if "thread_spawn_edges" in table_names(source):
         insert_rows(target, "thread_spawn_edges",
                     rows_for(source, "thread_spawn_edges", "child_thread_id", session_id), ignore=True)
-
-
-def publish_transcript(home, source, relative, backup, replace, published):
-    destination = home / relative
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    previous = None
-    if replace:
-        previous = backup / "transcripts" / relative
-        previous.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(destination, previous)
-    temporary = destination.with_name(destination.name + ".merge-" + uuid.uuid4().hex)
-    try:
-        shutil.copyfile(source, temporary)
-        if replace:
-            os.replace(temporary, destination)
-        else:
-            os.link(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-    published.append((destination, previous))
-    return destination
-
-
-def restore_transcripts(published):
-    for destination, previous in reversed(published):
-        if previous is None:
-            destination.unlink(missing_ok=True)
-        else:
-            os.replace(previous, destination)
 
 
 def check_integrity(connections):
@@ -813,6 +1003,7 @@ def run_peer_sync(args):
     args.allow_running = getattr(args, "allow_running", False)
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", args.peer):
         raise MergeError("Use an SSH host alias without shell syntax")
+    recover_before_sync(args.home, args.dry_run)
     run_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
     workspace = args.home / "session-merge-backups" / run_id
     workspace.mkdir(parents=True, mode=0o700)
@@ -824,6 +1015,10 @@ def run_peer_sync(args):
     announce(f"Peer backups: {remote_root}")
     ssh(args.peer, f"umask 077; cat > {shlex.quote(str(helper))}",
         input=Path(__file__).read_bytes())
+    recovery = ["--internal", "recover"]
+    if args.dry_run:
+        recovery.append("--dry-run")
+    ssh(args.peer, remote_command(helper, *recovery))
     selected_local = selected_peer = None
     if args.missing_only:
         selected_local, selected_peer = select_missing_sessions(args, helper)
@@ -937,6 +1132,9 @@ def plan_summary(plan):
 
 
 def internal_action(args):
+    if args.internal == "recover":
+        recover_before_sync(args.home, args.dry_run)
+        return
     if args.internal == "discard-run":
         discard_run(args.directory, args.home)
         return
@@ -989,7 +1187,7 @@ def main():
     parser.add_argument("--prefer-newer", action="store_true", help="Replace divergent histories only when their record timestamps identify a newer version")
     parser.add_argument("--allow-running", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--missing-only", action="store_true", help="Import missing sessions without changing shared sessions")
-    parser.add_argument("--internal", choices=("export", "preflight", "apply", "check-idle", "processes", "inventory", "mark-success", "cleanup", "discard-run"), help=argparse.SUPPRESS)
+    parser.add_argument("--internal", choices=("recover", "export", "preflight", "apply", "check-idle", "processes", "inventory", "mark-success", "cleanup", "discard-run"), help=argparse.SUPPRESS)
     parser.add_argument("--discard-empty", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--only-ids", help=argparse.SUPPRESS)
     parser.add_argument("--directory", type=Path, help=argparse.SUPPRESS)

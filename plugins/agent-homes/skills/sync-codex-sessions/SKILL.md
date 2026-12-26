@@ -35,7 +35,9 @@ Read [the usage guide](references/usage.md) before updating shared sessions or i
 Use `--interactive` to confirm updates and explicitly override active Codex processes.
 Without interactive mode, `--update-existing` requires closed Codex processes on both machines.
 Do not stop active Codex processes merely to bypass this guard.
-The script accepts strict transcript extensions.
+A split session extends only when all shared parts agree on the direction of the extension.
+An earlier conflict stops the merge even when the current file is identical or longer.
+The current file's timestamp cannot settle disagreements in an earlier part.
 Without `--prefer-newer`, it stops on divergent histories.
 Use `--prefer-newer` only when the user chooses newer-history replacement.
 The replacement includes the session's related transcript files and database records.
@@ -47,6 +49,9 @@ Preserve both histories during a repair. Do not concatenate transcripts or repla
 
 SQLite databases remain local to each machine. Never copy a live database over its peer's database.
 The script imports session records from SQLite snapshots and copies the associated transcripts.
+After an interrupted import, a normal sync first checks the pending changes on each machine.
+It restores incomplete imports and keeps completed ones. A preview stops if recovery is pending.
+If the files or affected rows have changed independently, preserve the recovery record and backups for review.
 Extra profiles that link their history to the base profile share it. Sync that history once.
 
 Runtime data stays under `~/.codex/`. Backups stay under `~/.codex/session-merge-backups/` on each machine.

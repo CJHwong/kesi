@@ -75,15 +75,17 @@ class PreferNewerTests(unittest.TestCase):
         self.assertEqual(plan["replace"], [FIRST])
 
     def test_newer_split_history_updates_the_current_rollout_path(self):
-        old = make_home(self.left, FIRST, transcript("2026-10-21T11:00:00Z", "old"))
-        original = make_home(self.right, FIRST, transcript("2026-10-21T11:00:00Z", "base"))
+        base = transcript("2026-10-21T11:00:00Z", "base")
+        old = make_home(self.left, FIRST, base)
+        original = make_home(self.right, FIRST, base + b'{"extra":true}\n')
         continuation = original.with_name(original.stem + "_33333333-3333-4333-8333-333333333333.jsonl")
         continuation.write_bytes(transcript("2026-10-23T13:00:00Z", "new"))
         with sqlite3.connect(self.right / "state_5.sqlite") as state:
             state.execute("UPDATE threads SET rollout_path=?", (str(continuation),))
         left, right = self.snapshots()
-        MERGE.apply_merge(self.left, left, right, self.root / "backup",
-                          update_existing=True, prefer_newer=True)
+        result = MERGE.apply_merge(self.left, left, right, self.root / "backup",
+                                   update_existing=True, prefer_newer=True)
+        self.assertEqual(result["extended"], 1)
         self.assertEqual(old.read_bytes(), original.read_bytes())
         with sqlite3.connect(self.left / "state_5.sqlite") as state:
             current = state.execute("SELECT rollout_path FROM threads").fetchone()[0]
@@ -107,8 +109,13 @@ class PreferNewerTests(unittest.TestCase):
         continuation.write_bytes(transcript("2026-10-21T12:00:00Z", "current"))
         with sqlite3.connect(self.left / "state_5.sqlite") as state:
             state.execute("UPDATE threads SET rollout_path=?", (str(continuation),))
-        make_home(self.right, FIRST, transcript("2026-10-23T13:00:00Z", "new"))
+        peer_base = make_home(self.right, FIRST, original.read_bytes())
+        peer_current = peer_base.with_name(continuation.name)
+        peer_current.write_bytes(transcript("2026-10-23T13:00:00Z", "new"))
+        with sqlite3.connect(self.right / "state_5.sqlite") as state:
+            state.execute("UPDATE threads SET rollout_path=?", (str(peer_current),))
         left, right = self.snapshots()
+        self.assertEqual(MERGE.make_plan(left, right, True, True)["replace"], [FIRST])
         original.write_bytes(original.read_bytes() + b'{"late":"write"}\n')
         with self.assertRaisesRegex(MERGE.MergeError, "changed after snapshot"):
             MERGE.apply_merge(self.left, left, right, self.root / "backup",

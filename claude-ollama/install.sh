@@ -56,9 +56,11 @@ if [ -L "$config_dir/plugins" ]; then
   rm "$config_dir/plugins"
 fi
 
+# The checks below feed grep a here-string, not a pipe. With pipefail, grep -q can
+# exit early, stop claude with SIGPIPE, and make an installed item look missing.
 add_marketplace() {
   local source="$1"
-  if CLAUDE_CONFIG_DIR="$config_dir" claude plugin marketplace list 2>/dev/null | grep -q 'kesi'; then
+  if grep -q 'kesi' <<<"$(CLAUDE_CONFIG_DIR="$config_dir" claude plugin marketplace list 2>/dev/null)"; then
     return 0
   fi
   CLAUDE_CONFIG_DIR="$config_dir" claude plugin marketplace add "$source"
@@ -81,7 +83,7 @@ while IFS= read -r plugin; do
   case "$plugin" in
     ""|\#*) continue ;;
   esac
-  if CLAUDE_CONFIG_DIR="$config_dir" claude plugin list 2>/dev/null | grep -q -- "$plugin"; then
+  if grep -q -- "$plugin" <<<"$(CLAUDE_CONFIG_DIR="$config_dir" claude plugin list 2>/dev/null)"; then
     echo "kept existing plugin $plugin" >&2
     continue
   fi

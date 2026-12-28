@@ -2,7 +2,7 @@
 """Sync the claude-ollama profile with its kesi snapshot, one item at a time.
 
 An item is one settings key (one entry, for a key that holds an object),
-CLAUDE.md, the status line script, or one command file. The state file keeps the value both sides last
+CLAUDE.md, the status line script, or one command or theme file. The state file keeps the value both sides last
 agreed on, so a difference shows which side changed:
 
   only the live profile changed  install keeps it, publish takes it
@@ -40,6 +40,7 @@ CREDENTIAL_SETTING = re.compile(
     r"API[_-]?KEY|AUTHORIZATION|(?:ACCESS|AUTH|REFRESH)[_-]?TOKEN|CREDENTIAL|SECRET|PASSWORD", re.I,
 )
 NEEDS_ANSWER = 3
+FILE_GROUPS = {"commands": "*.md", "themes": "*.json"}
 
 
 class Absent:
@@ -122,21 +123,24 @@ def delete_setting(settings, path):
 class Side:
     """One side of the sync: the live profile or the kesi snapshot."""
 
-    def __init__(self, settings_file, files, commands_dir, config_dir=None):
+    def __init__(self, settings_file, files, directories, config_dir=None):
         self.settings_file = settings_file
         self.files = files  # item name -> path on this side
-        self.commands_dir = commands_dir
+        self.directories = directories  # path group -> (directory, file pattern)
         # The live side writes its real path; the snapshot keeps a placeholder.
         self.config_dir = config_dir
         self.linked_settings = settings_file.resolve() != settings_file
-        self.linked_commands_dir = commands_dir.resolve() != commands_dir
+        self.linked_directories = {
+            name: directory.resolve() != directory for name, (directory, _) in directories.items()
+        }
         self.settings = {} if self.linked_settings else read_json(settings_file)
         self.changed_settings = False
 
     def file_path(self, path):
         if path[1] in self.files:
             return self.files[path[1]]
-        return self.commands_dir / path[2]
+        directory, _ = self.directories[path[1]]
+        return directory / path[2]
 
     def to_shared(self, text):
         return text.replace(str(self.config_dir), PLACEHOLDER) if self.config_dir else text
@@ -156,7 +160,7 @@ class Side:
         if path[0] == "settings":
             return self.linked_settings
         file = self.file_path(path)
-        if self.linked_commands_dir and file.parent == self.commands_dir:
+        if self.linked_directories.get(path[1], False):
             return True
         target = file.resolve()
         if target == file:
@@ -168,8 +172,10 @@ class Side:
         targets = targets or {}
         items = settings_items(self.settings)
         files = {("file", name): file for name, file in self.files.items()}
-        if not self.linked_commands_dir:
-            files.update({("file", "commands", file.name): file for file in sorted(self.commands_dir.glob("*.md"))})
+        for name, (directory, pattern) in self.directories.items():
+            if self.linked_directories[name]:
+                continue
+            files.update({("file", name, file.name): file for file in sorted(directory.glob(pattern))})
         for path, file in files.items():
             if self.private_path(path, targets) or not file.is_file():
                 continue
@@ -204,14 +210,16 @@ class Side:
 def live_side(config_dir):
     root = config_dir.resolve()
     files = {name: root / name for name in ("CLAUDE.md", "statusline-command.sh")}
-    return Side(root / "settings.json", files, root / "commands", config_dir=config_dir)
+    directories = {name: (root / name, pattern) for name, pattern in FILE_GROUPS.items()}
+    return Side(root / "settings.json", files, directories, config_dir=config_dir)
 
 
 def kesi_side(repo_dir):
     repo_dir = repo_dir.resolve()
     files = {"CLAUDE.md": repo_dir / "instructions" / "CLAUDE.md",
              "statusline-command.sh": repo_dir / "statusline" / "statusline-command.sh"}
-    return Side(repo_dir / "settings" / "settings.json", files, repo_dir / "commands")
+    directories = {name: (repo_dir / name, pattern) for name, pattern in FILE_GROUPS.items()}
+    return Side(repo_dir / "settings" / "settings.json", files, directories)
 
 
 # ------------------------------------------------------------------ state ---

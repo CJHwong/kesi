@@ -12,6 +12,9 @@ into `~/.claude-ollama`, separate from your default `~/.claude`, with its own st
 - A full, shareable `CLAUDE.md` with the working rules.
 - A status line with the model, context, cost, time and git branch.
 - The `claude-ollama` launcher.
+- Two custom Claude Code color themes in `themes/`: Moss Light and Moss Dark,
+  from the [Remote Come Troll](https://github.com/CJHwong/remote-come-troll) palette.
+  The setting selects `custom:moss-dark`. Run `/theme` to pick another one.
 - An example hook, [image-guard](hooks/image-guard/README.md), for models that cannot read
   images. It is off: `install.sh` does not install it.
 
@@ -41,8 +44,8 @@ If you have a local kesi clone:
 ./install.sh --kesi-path <your kesi clone>
 ```
 
-The installer backs up the managed files, syncs `settings.json`, `CLAUDE.md`
-and the commands into `~/.claude-ollama`, then installs the plugins in
+The installer backs up the managed files, syncs `settings.json`, `CLAUDE.md`,
+the commands and the themes into `~/.claude-ollama`, then installs the plugins in
 `plugins/plugins.txt`. It never copies auth or state.
 
 ## Log in
@@ -78,7 +81,7 @@ work too.
 ## Update and publish
 
 The live profile and this snapshot can differ. Each sync compares every
-settings entry, `CLAUDE.md` and each command against the value both sides last
+settings entry, `CLAUDE.md`, each command and each theme file against the value both sides last
 agreed on, kept in `~/.claude-ollama/.kesi-sync.json`:
 
 - Only the snapshot changed: `install.sh` takes it.

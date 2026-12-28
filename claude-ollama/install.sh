@@ -38,7 +38,7 @@ stamp="$(date +%Y%m%d-%H%M%S)"
 backup="$(dirname "$config_dir")/$(basename "$config_dir").backups/$stamp"
 mkdir -p "$backup" "$config_dir"
 
-for path in settings.json CLAUDE.md commands plugins .kesi-sync.json; do
+for path in settings.json CLAUDE.md commands themes plugins .kesi-sync.json; do
   if [ -e "$config_dir/$path" ] || [ -L "$config_dir/$path" ]; then
     cp -a "$config_dir/$path" "$backup/" 2>/dev/null || true
   fi

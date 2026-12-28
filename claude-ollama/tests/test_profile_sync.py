@@ -308,6 +308,39 @@ class Profiles(unittest.TestCase):
         self.run_sync("install")
         self.assertEqual((self.config / "statusline-command.sh").read_text(), "echo hi\n")
 
+    def test_theme_files_sync_both_ways(self):
+        (self.repo / "themes").mkdir()
+        (self.repo / "themes" / "moss.json").write_text('{"name": "Moss"}\n')
+        self.run_sync("install")
+        self.assertEqual((self.config / "themes" / "moss.json").read_text(), '{"name": "Moss"}\n')
+        (self.config / "themes" / "moss.json").write_text('{"name": "Moss 2"}\n')
+        self.run_sync("publish")
+        self.assertEqual((self.repo / "themes" / "moss.json").read_text(), '{"name": "Moss 2"}\n')
+
+    def test_new_live_theme_asks(self):
+        (self.config / "themes").mkdir()
+        (self.config / "themes" / "mine.json").write_text("{}\n")
+        self.run_sync("publish", Answers("l"))
+        self.assertFalse((self.repo / "themes" / "mine.json").exists())
+
+    def test_kesi_theme_deletion_reaches_live(self):
+        (self.repo / "themes").mkdir()
+        (self.repo / "themes" / "moss.json").write_text("{}\n")
+        self.run_sync("install")
+        (self.repo / "themes" / "moss.json").unlink()
+        self.run_sync("install")
+        self.assertFalse((self.config / "themes" / "moss.json").exists())
+
+    def test_linked_theme_directory_stays_local(self):
+        themes = self.config / "themes"
+        themes.mkdir()
+        renamed = self.config.parent / "personal-themes"
+        themes.rename(renamed)
+        themes.symlink_to(renamed, target_is_directory=True)
+        (renamed / "mine.json").write_text("personal fixture")
+        self.run_sync("publish")
+        self.assertFalse((self.repo / "themes" / "mine.json").exists())
+
     def test_kesi_deletion_reaches_live(self):
         (self.repo / "commands" / "go.md").unlink()
         self.run_sync("install")

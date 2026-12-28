@@ -15,6 +15,7 @@ rules
 agents
 skills
 plugins
+themes
 ollama-launch.config.toml
 
 # Items below this marker are private by default. The script asks before it

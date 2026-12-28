@@ -1,0 +1,17 @@
+# Shared Codex settings. Local machine settings stay in config.toml outside git.
+model = "gpt-6-luna"
+model_reasoning_effort = "medium"
+model_context_window = 500000
+model_auto_compact_token_limit = 400000
+service_tier = "default"
+
+[tui]
+status_line = ["model-with-reasoning", "five-hour-limit", "weekly-limit", "context-used", "total-input-tokens", "total-output-tokens", "branch-changes", "current-dir", "git-branch", "pull-request-number"]
+status_line_use_colors = true
+theme = "moss-dark"
+
+[features]
+hooks = true
+apps = false
+daemon_auto_start = false
+omit_skill_descriptions = false

@@ -12,6 +12,7 @@ Machine and work settings live elsewhere.
 | `my-tools/` | tools I wrote, and the setup my other tools need |
 | `plugins/` | Claude Code and Codex skills, and one hook for both |
 | `claude-ollama/` | my example Claude Code setup, run on Ollama models, with three mods |
+| `codex/` | shared Codex settings, AGENTS.md rules, and Moss themes for `~/.codex` |
 
 How the tools wrap and connect, from my Mac to a remote machine.
 
@@ -138,5 +139,17 @@ models. It installs into `~/.claude-ollama` and leaves `~/.claude` alone.
 ```
 
 See `claude-ollama/README.md` for the flags and the public rules.
+
+## Codex profile
+
+`codex/` holds shared Codex settings, the working rules as `AGENTS.md`, and
+the Moss themes. It installs into `${CODEX_HOME:-~/.codex}` and keeps local
+settings there.
+
+```sh
+./codex/install.sh
+```
+
+See `codex/README.md` for the sync rules and themes.
 
 MIT. See `LICENSE`.

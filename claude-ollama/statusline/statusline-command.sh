@@ -294,12 +294,28 @@ fi
 # a new count. The max-merge above then pins the display at the largest single
 # run, so it neither moves nor shows the lifetime figure. The transcripts are
 # the only record that spans every run, subagents included
-# (<session>/subagents/**/*.jsonl).
+# (<session>/subagents/**/*.jsonl plus the compact model-call sidecar
+# calls.jsonl.record).
 #
 # A session transcript can reach gigabytes, so the fold runs detached and keeps
 # one byte offset per file: each byte is parsed once, and a tick only reads the
-# result. One API response repeats its usage on several lines; it is counted
-# once per requestId (message.id when there is none).
+# result.
+#
+# Usage details the fold must handle:
+#   - One API response repeats its usage on several lines. Early lines are
+#     partial (smaller output count, no iterations), so keep the largest
+#     snapshot per requestId, not the first.
+#   - Forked subagent transcripts repeat the same requestId. Count each
+#     request once across all files, and still accept a larger snapshot when a
+#     later copy carries the final usage.
+#   - `usage.iterations` can carry `advisor_message` entries billed under a
+#     different model; fold those tokens under that model.
+#   - Compaction calls live in calls.jsonl.record as sent/came attachment
+#     pairs; price the came usage under the model of the preceding sent record.
+#
+# The mutable per-request ledger (offsets, records, buckets) lives in a pickle
+# sidecar. The small JSON the statusline reads carries only the derived values,
+# so a tick stays fast even for a session with 190K requests.
 #
 # Prices are USD per million tokens: input, output, cache read, 5m cache write,
 # 1h cache write. Fast mode bills 2x. Haiku 5.5 bills 5x when the prompt
@@ -307,36 +323,54 @@ fi
 # input. A model missing here is reported as unpriced, never guessed.
 # ---------------------------------------------------------------------------
 LIFETIME_PY=$(cat <<'PY'
-import fcntl, json, os, sys
+import fcntl, json, os, pickle, sys
 from pathlib import Path
 
 PRICES = {
     "claude-fable-5-2":  (8.00, 40.00, 0.20, 10.00, 16.00),
     "claude-mythos-5-2": (8.00, 40.00, 0.20, 10.00, 16.00),
+    "claude-opus-5-6":   (4.00, 20.00, 0.20, 5.00, 8.00),
     "claude-opus-5-5":   (4.00, 20.00, 0.20, 5.00, 8.00),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10, 2.50, 4.00),
     "claude-haiku-5-5":  (0.10, 0.50, 0.01, 0.125, 0.20),
 }
 FAST_MULTIPLIER = 2.0
 LONG_PROMPT = {"claude-haiku-5-5": (100_000, 5.0)}
-RECENT_IDS = 512
 BUCKETS = ("in", "out", "cread", "w5m", "w1h")
+STATE_VERSION = 2
 
 # Resolved, because each file's offset is keyed by its path: a relative and an
 # absolute spelling of one file would otherwise fold it twice.
 transcript, out_path = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+records_path = out_path.with_name(out_path.name + ".records")
 
 
-def load_state():
+def load_ledger():
     try:
-        return json.loads(out_path.read_text())
-    except (OSError, ValueError):
-        return {"files": {}, "buckets": {}}
+        with open(records_path, "rb") as handle:
+            ledger = pickle.load(handle)
+    except (OSError, EOFError, pickle.UnpicklingError):
+        return None
+    if not isinstance(ledger, dict) or ledger.get("v") != STATE_VERSION:
+        return None
+    return ledger
+
+
+def save_ledger(ledger):
+    tmp = records_path.with_name(f"{records_path.name}.tmp.{os.getpid()}")
+    with open(tmp, "wb") as handle:
+        pickle.dump(ledger, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, records_path)
 
 
 def session_files():
     sub_dir = transcript.with_suffix("")
-    extra = sorted(sub_dir.rglob("*.jsonl")) if sub_dir.is_dir() else []
+    if not sub_dir.is_dir():
+        return [transcript]
+    extra = sorted(
+        path for path in sub_dir.rglob("*")
+        if path.is_file() and (path.name.endswith(".jsonl") or path.name.endswith(".jsonl.record"))
+    )
     return [transcript] + extra
 
 
@@ -344,61 +378,150 @@ def usage_tokens(usage):
     split = usage.get("cache_creation") or {}
     w1h = split.get("ephemeral_1h_input_tokens", 0) or 0
     w5m = (usage.get("cache_creation_input_tokens", 0) or 0) - w1h
-    return {
-        "in": usage.get("input_tokens", 0) or 0,
-        "out": usage.get("output_tokens", 0) or 0,
-        "cread": usage.get("cache_read_input_tokens", 0) or 0,
-        "w5m": max(w5m, 0),
-        "w1h": w1h,
-    }
+    return (
+        usage.get("input_tokens", 0) or 0,
+        usage.get("output_tokens", 0) or 0,
+        usage.get("cache_read_input_tokens", 0) or 0,
+        max(w5m, 0),
+        w1h,
+    )
 
 
-def bucket_key(model, usage, tokens):
-    speed = usage.get("speed") or "standard"
-    prompt = tokens["in"] + tokens["cread"] + tokens["w5m"] + tokens["w1h"]
+def bucket_key(model, speed, tokens):
+    prompt = tokens[0] + tokens[2] + tokens[3] + tokens[4]
     threshold = LONG_PROMPT.get(model, (None,))[0]
     tier = "long" if threshold and prompt > threshold else "base"
     return f"{model}|{speed}|{tier}"
 
 
-def fold_line(raw, recent, buckets):
+def adjust_bucket(buckets, model, speed, tokens, sign):
+    key = bucket_key(model, speed, tokens)
+    bucket = buckets.get(key)
+    if bucket is None:
+        if sign < 0:
+            return
+        bucket = buckets[key] = dict.fromkeys(BUCKETS, 0)
+    for name, value in zip(BUCKETS, tokens):
+        bucket[name] += sign * value
+    if not any(bucket.values()):
+        del buckets[key]
+
+
+def contribution_size(tokens, advisors):
+    return sum(tokens) + sum(sum(advisor[2]) for advisor in advisors)
+
+
+def record_usage(ledger, request_id, model, speed, tokens, advisors=()):
+    records = ledger["records"]
+    buckets = ledger["buckets"]
+    model = sys.intern(str(model))
+    speed = sys.intern(str(speed))
+    advisors = tuple((sys.intern(str(m)), sys.intern(str(s)), t) for m, s, t in advisors)
+    size = contribution_size(tokens, advisors)
+    previous = records.get(request_id)
+    if previous is not None:
+        if size <= contribution_size(previous[2], previous[3]):
+            return False
+        adjust_bucket(buckets, previous[0], previous[1], previous[2], -1)
+        for advisor in previous[3]:
+            adjust_bucket(buckets, advisor[0], advisor[1], advisor[2], -1)
+    if size == 0:
+        records.pop(request_id, None)
+        return previous is not None
+    adjust_bucket(buckets, model, speed, tokens, 1)
+    for advisor in advisors:
+        adjust_bucket(buckets, advisor[0], advisor[1], advisor[2], 1)
+    records[request_id] = (model, speed, tokens, advisors)
+    return True
+
+
+def fold_model_call(record, file_state, ledger):
+    attachment = record.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "model_call":
+        return False
+    if "sent" in attachment:
+        model = (attachment.get("sent") or {}).get("model")
+        if isinstance(model, str) and model:
+            file_state["last_sent"] = model
+        return False
+    came = attachment.get("came")
+    if not isinstance(came, dict):
+        return False
+    usage = came.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    request_id = came.get("requestId") or record.get("uuid")
+    if not request_id:
+        return False
+    model = file_state.get("last_sent") or "?"
+    speed = usage.get("speed") or "standard"
+    return record_usage(ledger, "model_call:" + str(request_id), model, speed, usage_tokens(usage))
+
+
+def fold_assistant(record, ledger):
+    if record.get("type") != "assistant":
+        return False
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return False
+    usage = message.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    request_id = record.get("requestId") or message.get("id")
+    if not request_id:
+        return False
+    advisors = []
+    iterations = usage.get("iterations")
+    if isinstance(iterations, list):
+        for item in iterations:
+            if isinstance(item, dict) and item.get("type") == "advisor_message":
+                advisors.append((
+                    item.get("model") or "?",
+                    item.get("speed") or "standard",
+                    usage_tokens(item),
+                ))
+    return record_usage(
+        ledger,
+        str(request_id),
+        message.get("model") or "?",
+        usage.get("speed") or "standard",
+        usage_tokens(usage),
+        tuple(advisors),
+    )
+
+
+def fold_line(raw, file_state, ledger):
+    if b'"model_call"' in raw:
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            return False
+        return fold_model_call(record, file_state, ledger)
     if b'"usage"' not in raw:
-        return
+        return False
     try:
         record = json.loads(raw)
     except ValueError:
-        return
-    message = record.get("message")
-    if record.get("type") != "assistant" or not isinstance(message, dict):
-        return
-    usage = message.get("usage")
-    request_id = record.get("requestId") or message.get("id")
-    if not usage or not request_id or request_id in recent:
-        return
-    recent.append(request_id)
-    tokens = usage_tokens(usage)
-    if not any(tokens.values()):
-        return
-    key = bucket_key(message.get("model") or "?", usage, tokens)
-    bucket = buckets.setdefault(key, dict.fromkeys(BUCKETS, 0))
-    for name in BUCKETS:
-        bucket[name] += tokens[name]
+        return False
+    return fold_assistant(record, ledger)
 
 
-def fold_file(path, file_state, buckets):
+def fold_file(path, file_state, ledger):
+    consumed = False
     size = path.stat().st_size
-    if size < file_state["offset"]:
+    if size < file_state.get("offset", 0):
         print(f"statusline: {path} shrank, re-reading it", file=sys.stderr)
-        file_state.update(offset=0, recent=[])
-    recent = file_state["recent"]
+        file_state.update(offset=0, last_sent=None)
+    file_state.setdefault("offset", 0)
     with open(path, "rb") as handle:
         handle.seek(file_state["offset"])
         for raw in handle:
             if not raw.endswith(b"\n"):
                 break  # Claude Code is still writing this line.
             file_state["offset"] += len(raw)
-            fold_line(raw, recent, buckets)
-            del recent[:-RECENT_IDS]
+            consumed = True
+            fold_line(raw, file_state, ledger)
+    return consumed
 
 
 def price(buckets):
@@ -423,14 +546,27 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return  # Another fold of this session is running.
-    state = load_state()
+    ledger = load_ledger()
+    is_new = ledger is None
+    if is_new:
+        ledger = {"v": STATE_VERSION, "files": {}, "records": {}, "buckets": {}}
+    consumed = False
     for path in session_files():
-        file_state = state["files"].setdefault(str(path), {"offset": 0, "recent": []})
+        file_state = ledger["files"].setdefault(str(path), {"offset": 0})
         try:
-            fold_file(path, file_state, state["buckets"])
+            if fold_file(path, file_state, ledger):
+                consumed = True
         except OSError as error:
             print(f"statusline: skip {path}: {error}", file=sys.stderr)
-    state["cost"], state["unpriced"] = price(state["buckets"])
+    cost, unpriced = price(ledger["buckets"])
+    if consumed or is_new:
+        save_ledger(ledger)
+    state = {
+        "v": STATE_VERSION,
+        "cost": cost,
+        "unpriced": unpriced,
+        "buckets": ledger["buckets"],
+    }
     tmp = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
     tmp.write_text(json.dumps(state))
     os.replace(tmp, out_path)
